@@ -16,7 +16,7 @@ permissions: {}
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - name: Prepare Aurora.swift part 1
         shell: bash
@@ -180,7 +180,7 @@ jobs:
               var body: some View {
                   NavigationStack {
                       Form {
-                          Section("Aurora 6.3") {
+                          Section("Aurora 6.4") {
                               NavigationLink("Аккаунты VK ID") { Accounts() }
                               NavigationLink("Музыка с iPhone") { LibraryPlayer() }
                               NavigationLink("Клан, уровни и монеты") { ClanScreen() }
@@ -581,6 +581,7 @@ jobs:
                           }
                           if !warning.isEmpty { Text(warning).foregroundStyle(.secondary) }
                       } footer: {
+                          if client.preview && peer != nil { Text("В демочате хранятся последние 10 голосовых до выхода из демо. Они не отправляются в ВК.") }
                           Text("Формат M4A. ВК может отклонить запись. При выходе из диктофона временный файл удаляется.")
                       }
                   }.navigationTitle(uploading ? "Отправка…" : "Диктофон")
@@ -598,15 +599,15 @@ jobs:
                        }
                    }
                    .onAppear { visible = true }
-                   .onDisappear { visible = false; clear() }
-                   .onChange(of:phase) { if $0 == .background { stop(); silence() } }
-                   .onReceive(Timer.publish(every:0.5,on:.main,in:.common).autoconnect()) { _ in
-                       if let recorder {
           END_AURORA_FILE
       - name: Prepare Aurora.swift part 3
         shell: bash
         run: |
           cat >> Aurora.swift <<'END_AURORA_FILE'
+                   .onDisappear { visible = false; clear() }
+                   .onChange(of:phase) { if $0 == .background { stop(); silence() } }
+                   .onReceive(Timer.publish(every:0.5,on:.main,in:.common).autoconnect()) { _ in
+                       if let recorder {
                            time = Int(recorder.currentTime)
                            if !recorder.isRecording { stop() }
                        }
@@ -798,7 +799,12 @@ jobs:
               @Published private(set) var chatRevision = 0
               private var demoLikes:Set<String> = []
               private var sampleChat:[Row] = [["id":1,"out":0,"text":"Это локальный пример. Сообщения не уходят в ВК.","date":Int(Date().timeIntervalSince1970)]]
-              func startPreview() { preview = true; online = true; status = "" }
+              func startPreview() {
+                  guard !busy, ticket == nil else { return }
+                  preview = true
+                  online = true
+                  status = ""
+              }
               private func sample(_ method:String,_ fields:[String:String]) throws -> Any {
                   let friend:Row = ["first_name":"Саша","last_name":"Север","id":9]
                   let group:Row = ["name":"Зимний клуб","id":3]
@@ -817,7 +823,10 @@ jobs:
                   case "groups.get": return ["items":[group]]
                   case "friends.get": return ["items":[friend]]
                   case "messages.getConversations":
-                      return ["items":[["conversation":["peer":["id":9]],"last_message":sampleChat.last ?? [:]] as Row],"profiles":[friend]] as Row
+                      let peer:Row = ["id":9]
+                      let conversation:Row = ["peer":peer]
+                      let dialog:Row = ["conversation":conversation,"last_message":sampleChat.last ?? [:]]
+                      return ["items":[dialog],"profiles":[friend]] as Row
                   case "messages.getHistory": return ["items":Array(sampleChat.reversed())]
                   case "messages.send":
                       sampleChat.append(["id":sampleChat.count+1,"text":fields["message"] ?? "","out":1,"date":Int(Date().timeIntervalSince1970)])
@@ -914,17 +923,25 @@ jobs:
               func sendRecording(_ file:URL, peer:String, nonce:Int) async throws {
                   guard Int(peer) != nil, file.isFileURL, online else { throw Failure("Открой диалог заново.") }
                   if preview {
-                      _ = try sample("messages.send",["message":"🎙 Демо · запись не отправлена в ВК"])
-                      return
-                  }
-                  let epoch = generation
-                  let server = try await api("docs.getMessagesUploadServer",["type":"audio_message","peer_id":peer]) as? Row
-                  guard let address = server?.str("upload_url"),let url = URL(string:address),
+                      let clip = try Data(contentsOf:file)
+                      guard !clip.isEmpty, clip.count <= 8_000_000 else { throw Failure("Запись пустая или слишком большая.") }
           END_AURORA_FILE
       - name: Prepare Client.swift part 2
         shell: bash
         run: |
           cat >> Client.swift <<'END_AURORA_FILE'
+                      let recorded = sampleChat.indices.filter { sampleChat[$0]["localVoice"] != nil }
+                      if recorded.count >= 10, let first = recorded.first {
+                          sampleChat[first].removeValue(forKey:"localVoice")
+                          sampleChat[first]["text"] = "Демо · запись удалена из памяти"
+                      }
+                      sampleChat.append(["id":sampleChat.count+1,"text":"🎙 Демо · запись на устройстве","out":1,"localVoice":clip,"date":Int(Date().timeIntervalSince1970)])
+                      chatRevision += 1
+                      return
+                  }
+                  let epoch = generation
+                  let server = try await api("docs.getMessagesUploadServer",["type":"audio_message","peer_id":peer]) as? Row
+                  guard let address = server?.str("upload_url"),let url = URL(string:address),
                         url.scheme == "https",let host = url.host, url.user == nil, url.password == nil, url.port == nil,
                         ["vk.ru","vk.com","vkuseraudio.net","userapi.com","vk-cdn.net","vkuseraudio.ru","vk-cdn.ru"].contains(where:{host == $0 || host.hasSuffix("."+$0)}) else {
                       throw Failure("Нет поддерживаемого адреса загрузки ВК.")
@@ -1236,6 +1253,44 @@ jobs:
                    }
               }
           }
+
+          struct LocalVoice: View {
+              let clip: Data
+              @State private var audio: AVAudioPlayer?
+              @State private var warning = ""
+              private func stop() {
+                  guard let current = audio else { return }
+                  current.stop()
+                  audio = nil
+          END_AURORA_FILE
+      - name: Prepare Extras.swift part 2
+        shell: bash
+        run: |
+          cat >> Extras.swift <<'END_AURORA_FILE'
+                  try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
+              }
+              private func toggle() {
+                  if audio != nil { stop(); return }
+                  warning = ""
+                  do {
+                      let sound = try AVAudioPlayer(data:clip)
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback)
+                      try session.setActive(true)
+                      audio = sound
+                      if !sound.play() { stop(); warning = "Не удалось запустить запись." }
+                  } catch { stop(); warning = "Запись недоступна." }
+              }
+              var body: some View {
+                  VStack {
+                      Button(audio == nil ? "Прослушать" : "Остановить") { toggle() }
+                      if !warning.isEmpty { Text(warning).font(.caption) }
+                  }.onDisappear { stop() }
+                   .onReceive(Timer.publish(every:0.5,on:.main,in:.common).autoconnect()) { _ in
+                       if let current = audio, !current.isPlaying { stop() }
+                   }
+              }
+          }
           END_AURORA_FILE
       - name: Prepare Info.plist part 1
         shell: bash
@@ -1285,13 +1340,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.6.3</string>
+          	<string>0.6.4</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>9</string>
+          	<string>10</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
@@ -1455,6 +1510,7 @@ jobs:
         shell: bash
         run: |
           cat > Views.swift <<'END_AURORA_FILE'
+          import AVFoundation
           import Combine
           import SwiftUI
           let destinations = ["feed":"Лента","friends":"Друзья","groups":"Группы","services":"Сервисы","im":"Чаты","me":"Профиль"]
@@ -1475,7 +1531,14 @@ jobs:
               @Environment(\.scenePhase) var phase
               @Environment(\.accessibilityReduceMotion) var reduce
               @StateObject private var client = Client()
+              #if targetEnvironment(simulator)
+              static var checkPage:String? {
+                  destinations.keys.first { ProcessInfo.processInfo.arguments.contains("--check-" + $0) }
+              }
+              @State private var page = Home.checkPage ?? "feed"
+              #else
               @State private var page = "feed"
+              #endif
               @State private var settings = false
               @State private var ready = false
               @AppStorage("flakes") var flakes = 42.0
@@ -1541,14 +1604,18 @@ jobs:
                    }
                    .environmentObject(client)
                    .overlay { if hide && phase != .active { Curtain() } }
-                   .onAppear { if !ready { page = destinations[prefs.value.start] == nil ? "feed":prefs.value.start; ready = true
-                          #if targetEnvironment(simulator)
-                          for testPage in ["feed","im","services","friends","groups","me"] where ProcessInfo.processInfo.arguments.contains("--check-"+testPage) {
-                              client.startPreview()
-                              page = testPage
-                          }
-                          #endif
-                      } }
+                   .onAppear {
+                       guard !ready else { return }
+                       ready = true
+                       #if targetEnvironment(simulator)
+                       if let key = Self.checkPage {
+                           page = key
+                           client.startPreview()
+                           return
+                       }
+                       #endif
+                       page = destinations[prefs.value.start] == nil ? "feed":prefs.value.start
+                   }
                    .onReceive(NotificationCenter.default.publisher(for:.NSProcessInfoPowerStateDidChange)) { _ in economy = ProcessInfo.processInfo.isLowPowerModeEnabled }
               }
           }
@@ -1696,58 +1763,79 @@ jobs:
                   }.task(id:client.online) {
                       await load()
                       #if targetEnvironment(simulator)
-                      if client.preview && ProcessInfo.processInfo.arguments.contains("--check-"+page) && error.isEmpty {
-                          if page == "services" {
           END_AURORA_FILE
       - name: Prepare Views.swift part 2
         shell: bash
         run: |
           cat >> Views.swift <<'END_AURORA_FILE'
-                              guard links.count == 5, links["Звонки"] == "https://vk.ru/calls" else { return }
+                      if client.preview && Home.checkPage == page && !Task.isCancelled {
+                          await verifyScreen()
+                      }
+                      #endif
+                  }
+              }
+              #if targetEnvironment(simulator)
+              private func verifyScreen() async {
+                  let marker = URL.documentsDirectory.appendingPathComponent("checked-"+page)
+                  var result = "PASS " + page
+                  do {
+                      if !error.isEmpty { throw Failure("load failed") }
+                      try await checkContents()
+                  } catch {
+                      result = "FAIL " + page + " " + error.localizedDescription
+                  }
+                  guard !Task.isCancelled else { return }
+                  do { try Data((result+"\n").utf8).write(to:marker,options:.atomic) }
+                  catch { print("Marker write failed",error) }
+              }
+              private func checkContents() async throws {
+                          if page == "services" {
+                              guard links.count == 5, links["Звонки"] == "https://vk.ru/calls" else { throw Failure("service routes") }
                               for address in links.values {
-                                  guard let url = URL(string:address), url.scheme == "https", url.host != nil else { return }
+                                  guard let url = URL(string:address), url.scheme == "https", url.host != nil else { throw Failure("URL") }
                               }
                           }
-                          if ["me","groups","friends"].contains(page) && rows.count != 1 { return }
+                          guard !["me","groups","friends"].contains(page) || rows.count == 1 else { throw Failure("profile or list") }
                           if page == "feed" {
-                              guard rows.count == 3 else { return }
+                              guard rows.count == 3 else { throw Failure("feed count") }
                               do {
                                   for action in ["likes.add","likes.delete"] {
                                       _ = try await client.api(action,["item_id":"1"])
                                       let feed = try await client.api("newsfeed.get") as? Row
                                       let likes = feed?.rows("items").first?.obj("likes")
                                       let expected = action == "likes.add" ? "15" : "14"
-                                      guard likes?.str("count") == expected else { return }
+                                      guard likes?.str("count") == expected else { throw Failure("likes") }
                                   }
-                              } catch { return }
+                              } catch { throw error }
                               let test = rows[0].str("text").lowercased()
-                              guard !auVisible(test,"катка","",false,false,false,false,false,false,false) else { return }
+                              guard !auVisible(test,"катка","",false,false,false,false,false,false,false) else { throw Failure("filter") }
                           }
                           if page == "im" {
                               var clan = ClanData()
                               for task in ["a","b","c","a"] { clan.award(task,day:"1") }
-                              guard clan.xp == 75, clan.coins == 30 else { return }
+                              guard clan.xp == 75, clan.coins == 30 else { throw Failure("clan rewards") }
                               clan.unlock("⚡️")
                               clan.award("a",day:"2")
                               clan.award("old",day:"1")
-                              guard clan.xp == 100 else { return }
-                              guard clan.level == 2, clan.coins == 10, clan.badge == "⚡️" else { return }
-                              guard rows.first?.obj("conversation").obj("peer").str("id") == "9" else { return }
+                              guard clan.xp == 100 else { throw Failure("clan day") }
+                              guard clan.level == 2, clan.coins == 10, clan.badge == "⚡️" else { throw Failure("clan badge") }
+                              guard rows.first?.obj("conversation").obj("peer").str("id") == "9" else { throw Failure("chat peer") }
                               do {
                                   _ = try await client.api("messages.send",["message":"sample","peer_id":"9"])
                                   let data = try await client.api("messages.getHistory",["peer_id":"9"]) as? Row
-                                  guard data?.rows("items").first?.str("text") == "sample" else { return }
-                                  try await client.sendRecording(URL(fileURLWithPath:"/demo.m4a"),peer:"9",nonce:1)
+                                  guard data?.rows("items").first?.str("text") == "sample" else { throw Failure("text send") }
+                                  let file = URL.documentsDirectory.appendingPathComponent("test.wav")
+                                  try await client.sendRecording(file,peer:"9",nonce:1)
                                   let voice = try await client.api("messages.getHistory",["peer_id":"9"]) as? Row
-                                  guard voice?.rows("items").first?.str("text").contains("Демо") == true else { return }
-                              } catch { return }
+                                  guard let bytes = voice?.rows("items").first?["localVoice"] as? Data else { throw Failure("voice missing") }
+                                  let original = try Data(contentsOf:file)
+                                  guard bytes == original else { throw Failure("voice bytes") }
+                                  let decoded = try AVAudioPlayer(data:bytes)
+                                  guard decoded.duration > 0 else { throw Failure("voice decode") }
+                              } catch { throw error }
                           }
-                          let marker = URL.documentsDirectory.appendingPathComponent("checked-"+page)
-                          try? Data(("PASS "+page+"\n").utf8).write(to:marker,options:.atomic)
-                      }
-                      #endif
-                  }
               }
+              #endif
           }
           struct Post:View {
               let item:Row
@@ -1867,6 +1955,9 @@ jobs:
                                       VStack(alignment:.leading,spacing:4) {
                                           if !own && (Int(peer) ?? 0) >= 2000000000 { Text("ID "+m.str("from_id")).font(.caption) }
                                           if !m.str("text").isEmpty { Text(m.str("text")).textSelection(.enabled) }
+                                          if client.preview, let data = m["localVoice"] as? Data {
+                                              LocalVoice(clip:data).id(m.str("id"))
+                                          }
                                           if let url = URL(string:photo(m)),url.scheme == "https" {
                                               AsyncImage(url:url) { image in image.resizable().scaledToFit() } placeholder:{ ProgressView() }
                                           } else if let voice = m.rows("attachments").first(where: { $0.str("type") == "audio_message" }) {
@@ -2067,21 +2158,46 @@ jobs:
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$app"
           bundle=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
+          : > checks.txt
+          failed=0
           for page in feed im services friends groups me; do
-            xcrun simctl terminate "$device" "$bundle" 2>/dev/null || true
             data=$(xcrun simctl get_app_container "$device" "$bundle" data)
             marker="$data/Documents/checked-$page"
+            mkdir -p "$data/Documents"
             rm -f "$marker"
-            xcrun simctl launch "$device" "$bundle" "--check-$page"
-            for attempt in {1..30}; do
-              if [[ -s "$marker" ]]; then break; fi
-              sleep 1
-            done
-            test -s "$marker" || { echo "Screen did not finish: $page"; exit 1; }
-            cat "$marker"
-            sleep 1
-            xcrun simctl io "$device" screenshot "screen-$page.png"
+            if [[ "$page" == im ]]; then
+              python3 - "$data/Documents/test.wav" <<'WAV'
+          import wave,sys
+          with wave.open(sys.argv[1],"wb") as w:
+              w.setparams((1,2,16000,0,"NONE","not compressed"))
+              w.writeframes(bytes(16000))
+          WAV
+            fi
+            outcome="TIMEOUT $page"
+            if xcrun simctl launch --terminate-running-process "$device" "$bundle" "--check-$page"; then
+              for attempt in {1..90}; do
+                if [[ -s "$marker" ]]; then outcome=$(cat "$marker"); break; fi
+                sleep 1
+              done
+            else
+              outcome="LAUNCH FAILED $page"
+            fi
+            sleep 2
+            if ! xcrun simctl io "$device" screenshot "screen-$page.png"; then
+              echo "::error::Screenshot failed $page"
+              failed=1
+            fi
+            echo "$outcome" | tee -a checks.txt
+            if [[ "$outcome" != "PASS $page" ]]; then
+              echo "::error::$outcome"
+              failed=1
+            fi
           done
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            echo '### Aurora · iOS Simulator' >> "$GITHUB_STEP_SUMMARY"
+            sed 's/^/- /' checks.txt >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$failed"
           END_AURORA_FILE
       - name: Verify source integrity
         shell: bash
@@ -2089,18 +2205,18 @@ jobs:
           python3 - <<'END_HASH'
           from pathlib import Path
           from hashlib import sha256
-          assert sha256(Path('Aurora.swift').read_bytes()).hexdigest() == 'e37fb9a5e0d2e1fe3faeb24513875204a0b1d116b3307c8f231e6c7b4ca0d382', 'Aurora.swift'
-          assert sha256(Path('Client.swift').read_bytes()).hexdigest() == '5e41034798531139ab6b2fb26cae0146e4c4ce70d5ce7c0e6af6c2d9747bf4c9', 'Client.swift'
-          assert sha256(Path('Extras.swift').read_bytes()).hexdigest() == '05e3719b84918fe886046b724dd07d44a2962f511d393084aa15ad196c0c03b4', 'Extras.swift'
-          assert sha256(Path('Info.plist').read_bytes()).hexdigest() == '068b89a706e957a3f61001500bde4d41993c3f896908afc809ad3a5c29f2f53e', 'Info.plist'
+          assert sha256(Path('Aurora.swift').read_bytes()).hexdigest() == '624db482d5e9f29d79afb7ea255336c185d5f73ef58201ec120b4ad3ddb4b9c8', 'Aurora.swift'
+          assert sha256(Path('Client.swift').read_bytes()).hexdigest() == '8fe489aedff52f754369ddab5870468cdbdfae565bb74d17dae9e75e84b9473f', 'Client.swift'
+          assert sha256(Path('Extras.swift').read_bytes()).hexdigest() == '62b458e6139585113caba8694ebc83476c1b35be267fbe3f767d6cb9fe6bac45', 'Extras.swift'
+          assert sha256(Path('Info.plist').read_bytes()).hexdigest() == '53a3b4e5b9a5f94d22d5409dcaa54f1577747479efe8d1a5880c2e95deedf2dc', 'Info.plist'
           assert sha256(Path('Rules.h').read_bytes()).hexdigest() == '9b385a67f5ef3d6478f3d4f47b17e863d15452c60567d66e3339cec575ad9d4b', 'Rules.h'
           assert sha256(Path('TestRules.c').read_bytes()).hexdigest() == 'ca0f73dbeaee4cc24a09d4577b8151c407fcfc5aff52fdb980ef6c35f35640e0', 'TestRules.c'
-          assert sha256(Path('Views.swift').read_bytes()).hexdigest() == 'd4155a9744fab6a49e4f243023dd0d70b0602d9104d7822f20206eeb914f1267', 'Views.swift'
+          assert sha256(Path('Views.swift').read_bytes()).hexdigest() == 'b53ffc2c06c06409c2b64da5134734941732742aa94f2ef206981381d568ce00', 'Views.swift'
           assert sha256(Path('build.sh').read_bytes()).hexdigest() == 'b7449d717f9a5185d2fd747447169853f6f19be67331cd168c52fa08d7a71380', 'build.sh'
           assert sha256(Path('check_links.py').read_bytes()).hexdigest() == '51b0bbc1763e061d8320122321b8d3de1f85428af00b801adbe7055bf261a453', 'check_links.py'
           assert sha256(Path('diagnostics.py').read_bytes()).hexdigest() == '4853d322e25543209a11fed184b8b9d0b357cbca7f4a58cf8181468be86f3017', 'diagnostics.py'
           assert sha256(Path('icons.py').read_bytes()).hexdigest() == 'c87bdd84f3de832b92a0b7f099735283360979bbb9f66c6671a2fddc74025f78', 'icons.py'
-          assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == '4597f349333b7cc46161c514e96c1f6d7d22e058a1791434acadf3c030ecf768', 'simulator.sh'
+          assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == 'c72a23f6bcc2794dc1b2d418db86c5e96d1599ca75ae8f6f029e8a519c54bb47', 'simulator.sh'
           print('Verified all source files')
           END_HASH
       - name: Build
@@ -2117,13 +2233,15 @@ jobs:
           path: Aurora-unsigned.ipa
           if-no-files-found: error
       - name: Launch native demo on iOS Simulator
-        timeout-minutes: 10
+        timeout-minutes: 26
         run: bash simulator.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: Aurora-simulator
-          path: screen-*.png
+          path: |
+            screen-*.png
+            checks.txt
           if-no-files-found: warn
       - name: Check Apple app associations
         if: always()
