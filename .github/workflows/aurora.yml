@@ -930,6 +930,14 @@ jobs:
         run: |
           cat >> Client.swift <<'END_AURORA_FILE'
                   let code = result.obj("error").str("error_code")
+                  if code == "1051" {
+                      if method == "users.get" && fields["user_ids"] == nil {
+                          let info = try await post("https://id.vk.ru/oauth2/user_info",["client_id":app,"access_token":ticket.access])
+                          guard epoch == generation else { throw CancellationError() }
+                          if let profile = ProfileData.basic(info), selected.isEmpty || profile.str("id") == selected { return [profile] }
+                      }
+                      throw Failure("ВК не разрешает "+method+" для текущего типа профиля (1051). Повторный вход не гарантирует доступ.")
+                  }
                   if code == "5" { logout(); status = "Сессия истекла. Войди снова."; throw Failure(status) }
                   if ["7","15","27","28","900","901","902"].contains(code) {
                       throw Failure("ВК ограничил доступ к " + method + " (код " + code + "). Проверь разрешения аккаунта и приложения.")
@@ -1331,7 +1339,7 @@ jobs:
                           Image(systemName:icon).font(.system(size:23,weight:.semibold)).foregroundStyle(.white)
                               .frame(width:48,height:48).background(color.gradient,in:RoundedRectangle(cornerRadius:15))
                           Text(title).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75).foregroundStyle(Color.primary)
-                      }.frame(maxWidth:.infinity,minHeight:86).contentShape(Rectangle())
+                      }.frame(maxWidth:.infinity,minHeight:96).background(color.opacity(0.08),in:RoundedRectangle(cornerRadius:19)).contentShape(Rectangle())
                   }.buttonStyle(.plain)
               }
           }
@@ -1381,7 +1389,7 @@ jobs:
               func reload() { cover = UIImage(contentsOfFile:URL.documentsDirectory.appendingPathComponent("cover.jpg").path) }
               var body:some View {
                   VStack(alignment:.leading,spacing:8) {
-                      LinearGradient(colors:colors(palette),startPoint:.topLeading,endPoint:.bottomTrailing)
+                      NorthSky()
                           .frame(height:132).overlay {
                               if let cover { Image(uiImage:cover).resizable().scaledToFill() }
                           }.clipped().clipShape(RoundedRectangle(cornerRadius:18))
@@ -1665,13 +1673,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.7.0</string>
+          	<string>0.8.0</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>11</string>
+          	<string>12</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
@@ -1766,6 +1774,227 @@ jobs:
                   post.rows("attachments").filter { row in
                       let type = row.str("type")
                       return (type == "photo" || type == "video") && !row.obj(type).isEmpty
+                  }
+              }
+          }
+
+          struct PinnedPerson: Codable, Identifiable, Equatable {
+              let id:String
+              let name:String
+              static func parse(_ raw:String) -> String? {
+                  var value = raw.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+                  if value.hasPrefix("vk.com/") || value.hasPrefix("vk.ru/") { value = "https://"+value }
+                  if value.hasPrefix("https://") {
+                      guard let url = NativeMedia.secure(value), ["vk.com","vk.ru","m.vk.com","m.vk.ru"].contains(url.host ?? ""),
+                            url.path.hasPrefix("/id") else { return nil }
+                      value = String(url.path.dropFirst())
+                  }
+                  if value.hasPrefix("id") { value.removeFirst(2) }
+                  guard value.count <= 12, value.allSatisfy({ $0.isASCII && $0.isNumber }), let id = Int(value), id > 0 else { return nil }
+                  return String(id)
+              }
+              static func filtered(_ items:[Self], _ query:String) -> [Self] {
+                  let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
+                  return items.filter { term.isEmpty || $0.name.localizedCaseInsensitiveContains(term) || ("id"+$0.id).contains(term.lowercased()) }
+              }
+          }
+          enum ProfileData {
+              static func basic(_ response:Row) -> Row? {
+                  let user = response.obj("user")
+                  guard let id = PinnedPerson.parse(user.str("user_id")) else { return nil }
+                  return ["id":id,"first_name":user.str("first_name"),"last_name":user.str("last_name"),"photo_200":user.str("avatar"),"status":"Базовый профиль VK ID"]
+              }
+          }
+          END_AURORA_FILE
+      - name: Prepare North.swift part 1
+        shell: bash
+        run: |
+          cat > North.swift <<'END_AURORA_FILE'
+          import SwiftUI
+
+          struct NorthSky:View {
+              @AppStorage("palette") var palette = 0
+              var body:some View {
+                  LinearGradient(colors:[Color(red:0.035,green:0.08,blue:0.22)]+colors(palette),startPoint:.topLeading,endPoint:.bottomTrailing)
+                      .overlay {
+                          Canvas { context,size in
+                              let w = size.width, h = size.height
+                              for i in 1...47 {
+                                  let x = CGFloat((i*37)%101)/101*w
+                                  let y = CGFloat((i*i*13)%103)/103*h
+                                  let d:CGFloat = i%5 == 0 ? 2.4:1.2
+                                  context.fill(Path(ellipseIn:CGRect(x:x,y:y,width:d,height:d)),with:.color(.white.opacity(0.65)))
+                              }
+                              let moon = CGRect(x:w-82,y:16,width:43,height:43)
+                              context.fill(Path(ellipseIn:moon.insetBy(dx:-10,dy:-10)),with:.color(.white.opacity(0.12)))
+                              context.fill(Path(ellipseIn:moon),with:.color(.white.opacity(0.92)))
+                              for n in 0...2 {
+                                  var ridge = Path()
+                                  ridge.move(to:CGPoint(x:0,y:h))
+                                  for i in 0...14 {
+                                      let x = CGFloat(i)*w/14
+                                      let offset = CGFloat((i*7+n*5)%9)*0.024
+                                      let y = h*(0.6+CGFloat(n)*0.155-offset)
+                                      ridge.addLine(to:CGPoint(x:x,y:y))
+                                  }
+                                  ridge.addLine(to:CGPoint(x:w,y:h))
+                                  ridge.closeSubpath()
+                                  context.fill(ridge,with:.color(Color(red:0.025,green:0.065,blue:0.18).opacity(0.26+Double(n)*0.23)))
+                              }
+                          }
+                      }.accessibilityHidden(true)
+              }
+          }
+          struct NorthAvatar:View {
+              let name:String
+              let address:String
+              var square = false
+              var body:some View {
+                  AsyncImage(url:NativeMedia.secure(address)) { phase in
+                      if let image = phase.image { image.resizable().scaledToFill() }
+                      else {
+                          LinearGradient(colors:[.indigo,.blue,.cyan],startPoint:.topLeading,endPoint:.bottomTrailing)
+                              .overlay { Text(name.split(separator:" ").prefix(2).map { String($0.prefix(1)) }.joined().uppercased()).font(.headline).foregroundStyle(.white) }
+                      }
+                  }.frame(width:50,height:50).clipShape(RoundedRectangle(cornerRadius:square ? 14:25))
+              }
+          }
+          struct PeoplePanel:View {
+              let people:[Row]
+              let loading:Bool
+              let problem:String
+              let retry:()->Void
+              @EnvironmentObject private var client:Client
+              @EnvironmentObject private var prefs:Preferences
+              @State private var pinned:[PinnedPerson] = []
+              @State private var query = ""
+              @State private var selection = 0
+              @State private var adding = false
+              @State private var nickname = ""
+              @State private var address = ""
+              @State private var removal:PinnedPerson?
+              private var key:String { "aurora.people."+(client.preview ? "demo":client.selected) }
+              private var persistent:Bool { !client.preview && !client.selected.isEmpty }
+              private func save(_ items:[PinnedPerson]) {
+                  pinned = items
+                  if persistent, let data = try? JSONEncoder().encode(items) { UserDefaults.standard.set(data,forKey:key) }
+              }
+              private func pin(_ person:PinnedPerson) {
+                  save([person]+pinned.filter { $0.id != person.id })
+              }
+              private var local:[PinnedPerson] { PinnedPerson.filtered(pinned,query) }
+              private var filtered:[Row] {
+                  people.filter { row in
+                      let text = row.str("first_name")+" "+row.str("last_name")+" id"+row.str("id")
+                      return query.isEmpty || text.localizedCaseInsensitiveContains(query)
+                  }
+              }
+              private var header:some View {
+                  NorthSky().frame(height:126).overlay(alignment:.bottomLeading) {
+                      VStack(alignment:.leading,spacing:4) {
+                          Text("AURORA   /   ЛЮДИ").font(.caption2.bold()).tracking(1.7)
+                          Text("Друзья").font(.largeTitle.bold())
+                          Text("В избранном · "+String(pinned.count)).font(.subheadline)
+                      }.foregroundStyle(.white).padding(16)
+                  }.overlay(alignment:.bottomTrailing) {
+                      Button { adding = true } label: { Image(systemName:"person.badge.plus").font(.title3).frame(width:46,height:46).background(.white.opacity(0.22),in:Circle()) }
+                          .foregroundStyle(.white).accessibilityLabel("Добавить в избранное").padding(12)
+                  }.clipShape(RoundedRectangle(cornerRadius:24))
+              }
+              private func line(_ p:PinnedPerson, image:String, caption:String) -> some View {
+                  HStack(spacing:12) {
+                      NavigationLink { Chat(peer:p.id,title:p.name) } label: {
+                          HStack(spacing:12) {
+                              NorthAvatar(name:p.name,address:image,square:prefs.value.square)
+                              VStack(alignment:.leading,spacing:4) {
+                                  Text(p.name).font(.headline).lineLimit(1)
+                                  Text(caption).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                              }
+                              Spacer()
+                              Image(systemName:"bubble.left").foregroundStyle(Color.accentColor)
+                          }.contentShape(Rectangle())
+                      }.buttonStyle(.plain)
+                      let saved = pinned.contains { $0.id == p.id }
+                      Button { if saved { removal = p } else { pin(p) } } label: {
+                          Image(systemName:saved ? "star.fill":"star").foregroundStyle(saved ? Color.orange:Color.secondary).frame(width:44,height:44)
+                      }.accessibilityLabel(saved ? "Убрать из избранного":"В избранное")
+                  }.padding(.leading,12).padding(.trailing,4).padding(.vertical,9)
+                  .background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:20))
+                  .contextMenu { Button("Скопировать ссылку") { UIPasteboard.general.string = "https://vk.ru/id"+p.id } }
+              }
+              private var notice:some View {
+                  VStack(alignment:.leading,spacing:12) {
+                      Label("Список ВК недоступен",systemImage:"lock.circle.fill").font(.headline)
+                      Text(problem).font(.subheadline).foregroundStyle(.secondary)
+                      Button("Добавить по ID в избранное") { adding = true }.buttonStyle(.borderedProminent)
+                      Button("Проверить доступ снова",action:retry).disabled(loading)
+                  }.frame(maxWidth:.infinity,alignment:.leading).padding(18)
+                   .background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:22))
+              }
+              private var editor:some View {
+                  NavigationStack {
+                      Form {
+                          Section("На этом iPhone") {
+                              TextField("Имя",text:$nickname)
+                              TextField("ID или vk.ru/id123",text:$address).textInputAutocapitalization(.never).autocorrectionDisabled()
+                              if !address.isEmpty && PinnedPerson.parse(address) == nil { Text("Укажи числовой ID или ссылку вида vk.com/id123.").foregroundStyle(.secondary) }
+                          }
+                          Text("Запись видна только тебе. Заявка в друзья не отправляется. Для переписки ВК должен разрешить доступ к сообщениям.")
+                          if !persistent { Text("Список сохранится только до закрытия раздела.") }
+                      }.navigationTitle("В избранное").navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement:.cancellationAction) { Button("Отмена") { adding = false } }
+                          ToolbarItem(placement:.confirmationAction) {
+                              Button("Сохранить") {
+                                  guard let id = PinnedPerson.parse(address) else { return }
+                                  let title = nickname.trimmingCharacters(in:.whitespacesAndNewlines)
+                                  pin(PinnedPerson(id:id,name:title.isEmpty ? "id"+id:String(title.prefix(80))))
+                                  query = ""; selection = 1; adding = false
+                              }.disabled(PinnedPerson.parse(address) == nil)
+                          }
+                      }
+                  }.presentationDetents([.medium,.large])
+              }
+              var body:some View {
+                  ScrollView {
+                      LazyVStack(spacing:12) {
+                          header
+                          Picker("Источник",selection:$selection) {
+                              Text("ВКонтакте").tag(0)
+                              Text("Избранное").tag(1)
+                          }.pickerStyle(.segmented)
+                          if selection == 1 || !people.isEmpty {
+                              HStack {
+                                  Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                                  TextField("Имя или ID",text:$query)
+                                  if !query.isEmpty { Button { query = "" } label: { Image(systemName:"xmark.circle.fill") } }
+                              }.padding(12).background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:15))
+                          }
+                          if selection == 0 {
+                              if loading { ProgressView() }
+                              if !problem.isEmpty { notice }
+                              let records = filtered
+                              ForEach(records.indices,id:\.self) { i in
+                                  let row = records[i]
+                                  let id = row.str("id")
+                                  let name = row.str("first_name")+" "+row.str("last_name")
+                                  line(PinnedPerson(id:id,name:name),image:row.str("photo_100"),caption:row.str("online") == "1" ? "В сети":"id"+id)
+                              }
+                              if records.isEmpty && !loading && problem.isEmpty { Text("Друзей не найдено").padding() }
+                          } else {
+                              Text(persistent ? "На этом iPhone · только для текущего аккаунта":"Временный список до закрытия раздела").font(.footnote).foregroundStyle(.secondary)
+                              ForEach(local) { p in line(p,image:"",caption:"id"+p.id) }
+                              if local.isEmpty { Text(query.isEmpty ? "Добавь человека по ссылке или ID":"Совпадений нет").padding() }
+                              Button("Добавить человека") { adding = true }.buttonStyle(.bordered)
+                          }
+                      }.padding(.horizontal,16).padding(.vertical,10)
+                  }.background(Color(uiColor:.systemGroupedBackground))
+                  .onAppear {
+                      if persistent, let data = UserDefaults.standard.data(forKey:key) { pinned = (try? JSONDecoder().decode([PinnedPerson].self,from:data)) ?? [] }
+                  }
+                  .sheet(isPresented:$adding,onDismiss:{ nickname = ""; address = "" }) { editor }
+                  .alert(item:$removal) { p in
+                      Alert(title:Text("Убрать из избранного?"),message:Text(p.name),primaryButton:.destructive(Text("Убрать")) { save(pinned.filter { $0.id != p.id }) },secondaryButton:.cancel(Text("Отмена")))
                   }
               }
           }
@@ -1954,12 +2183,12 @@ jobs:
                   let keys = prefs.value.tabs.filter { destinations[$0] != nil && symbols[$0] != nil && seen.insert($0).inserted }
                   return keys.contains("services") ? keys : Array(keys.prefix(4))+["services"]
               }
-              var body: some View {
-                  NavigationStack {
-                      VStack(spacing:0) {
-                          HStack {
-                              Button { settings = true } label: { Label("Aurora",systemImage:"snowflake").bold() }
-                              Spacer()
+              private var topBar:some View {
+                  HStack(spacing:12) {
+                      Button { settings = true } label: {
+                          Image(systemName:"snowflake").font(.title3.bold()).foregroundStyle(.white)
+                              .frame(width:40,height:40).background(LinearGradient(colors:colors(palette),startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:14))
+                      }.accessibilityLabel("Настройки Aurora")
                               Menu {
                                   ForEach(destinations.keys.sorted(),id:\.self) { key in
                                       Button(destinations[key]!) { page = key }
@@ -1971,11 +2200,44 @@ jobs:
                                       if client.online { Button("Добавить аккаунт") { client.addAnother() } }
                                   }
                                   if client.online { Button(client.preview ? "Выйти из демо":"Выйти на устройстве",role:.destructive) { client.logout() } }
-                              } label: { Label(destinations[page] ?? "Меню",systemImage:"chevron.down") }
-                              Spacer()
-                              Button { prefs.value.focus.toggle() } label: { Image(systemName:prefs.value.focus ? "moon.fill":"moon").frame(width:44,height:44) }.accessibilityLabel("Фокус")
-                          }.foregroundStyle(.white).padding(.horizontal)
-                           .background(LinearGradient(colors:prefs.value.oled ? [.black,.black] : colors(palette),startPoint:.leading,endPoint:.trailing))
+                              } label: {
+                                  VStack(alignment:.leading,spacing:1) {
+                                      Text("AURORA").font(.caption2.bold()).tracking(1.7).foregroundStyle(.secondary)
+                                      HStack(spacing:6) {
+                                          Text(destinations[page] ?? "Меню").font(.title3.bold())
+                                          Image(systemName:"chevron.down").font(.caption.bold())
+                                      }
+                                  }.foregroundStyle(Color.primary)
+                              }
+                      Spacer()
+                      Button { prefs.value.focus.toggle() } label: {
+                          Image(systemName:prefs.value.focus ? "moon.fill":"moon").font(.title3)
+                              .frame(width:44,height:44).background(Color.accentColor.opacity(0.10),in:Circle())
+                      }.accessibilityLabel("Фокус")
+                  }.padding(.horizontal,16).padding(.vertical,8).background(.ultraThinMaterial)
+              }
+              private var dock:some View {
+                  HStack(spacing:2) {
+                      ForEach(bar,id:\.self) { key in
+                          Button {
+                              if prefs.value.taps { UISelectionFeedbackGenerator().selectionChanged() }
+                              page = key
+                          } label: {
+                              VStack(spacing:5) {
+                                  Image(systemName:symbols[key] ?? "circle").font(.system(size:19,weight:.medium))
+                                  Text(destinations[key] ?? "").font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
+                              }.frame(maxWidth:.infinity,minHeight:52)
+                               .background(page == key ? Color.accentColor.opacity(0.14):Color.clear,in:RoundedRectangle(cornerRadius:17))
+                          }.foregroundStyle(page == key ? Color.accentColor:Color.secondary)
+                      }
+                  }.padding(5).background(.regularMaterial,in:RoundedRectangle(cornerRadius:23))
+                   .overlay { RoundedRectangle(cornerRadius:23).stroke(Color.secondary.opacity(0.15)) }
+                   .padding(.horizontal,12).padding(.vertical,5)
+              }
+              var body: some View {
+                  NavigationStack {
+                      VStack(spacing:0) {
+                          topBar
                           if client.preview { Text("Демо · вымышленные данные").font(.caption).foregroundStyle(.secondary) }
                           Group {
                               if client.online || page == "services" { SectionView(page:page).id(page) }
@@ -1983,23 +2245,9 @@ jobs:
                           }.frame(maxWidth:.infinity,maxHeight:.infinity).overlay {
                               if phase == .active && page != "services" && !reduce && flakes > 0 && !(economy && prefs.value.economy) { Snow(amount:flakes,speed:speed) }
                           }
-                          if prefs.value.bar {
-                              HStack {
-                                  ForEach(bar,id:\.self) { key in
-                                      Button {
-                                          if prefs.value.taps { UISelectionFeedbackGenerator().selectionChanged() }
-                                          page = key
-                                      } label: {
-                                          VStack {
-                                              Image(systemName:symbols[key]!)
-                                              Text(destinations[key]!).font(.caption2).lineLimit(1).minimumScaleFactor(0.7)
-                                          }.frame(maxWidth:.infinity,minHeight:48)
-                                      }.foregroundStyle(page == key ? Color.accentColor : Color.secondary)
-                                  }
-                              }.background(prefs.value.oled ? Color.black : Color(uiColor:.secondarySystemBackground))
-                          }
+                          if prefs.value.bar { dock }
                       }.toolbar(.hidden,for:.navigationBar)
-                  }.id(client.generation)
+                  }.id(client.generation).tint(palette == 4 ? Color.blue : colors(palette)[1])
                    .sheet(isPresented:$settings) {
                        Card(flakes:$flakes,palette:$palette,speed:$speed,zoom:$zoom,hide:$hide)
                            .overlay { if hide && phase != .active { Curtain() } }
@@ -2040,9 +2288,12 @@ jobs:
               var body:some View {
                   ScrollView {
                       VStack(alignment:.leading,spacing:18) {
-                          Image(systemName:"snowflake").font(.system(size:50)).foregroundStyle(.blue)
-                          Text("Aurora").font(.largeTitle.bold())
-                          Text("Неофициальный клиент ВКонтакте").foregroundStyle(.secondary)
+                          NorthSky().frame(height:185).overlay(alignment:.bottomLeading) {
+                              VStack(alignment:.leading,spacing:6) {
+                                  Label("Aurora",systemImage:"snowflake").font(.largeTitle.bold())
+                                  Text("Неофициальный клиент ВКонтакте").font(.footnote)
+                              }.foregroundStyle(.white).padding(18)
+                          }.clipShape(RoundedRectangle(cornerRadius:25))
                           if (Int(client.app) ?? 0) > 0 {
                               Text("Для первого входа оставь дополнительные разрешения выключенными.").font(.subheadline)
                               Button { client.login(scope) } label: {
@@ -2112,7 +2363,7 @@ jobs:
                       case "feed": result = try await client.api("newsfeed.get",["filters":"post","count":"40"])
                       case "im": result = try await client.api("messages.getConversations",["extended":"1","count":"50","fields":"photo_100"])
                       case "me": result = try await client.api("users.get",["fields":"photo_200,status,city"])
-                      case "friends": result = try await client.api("friends.get",["fields":"photo_100","count":"200"])
+                      case "friends": result = try await client.api("friends.get",["fields":"photo_100,online","count":"200"])
                       case "groups": result = try await client.api("groups.get",["extended":"1","count":"100"])
                       default: result = try await client.api("apps.getCatalog",["platform":"ios","count":"50"])
                       }
@@ -2147,6 +2398,11 @@ jobs:
                       }
                   }
               }
+          END_AURORA_FILE
+      - name: Prepare Views.swift part 2
+        shell: bash
+        run: |
+          cat >> Views.swift <<'END_AURORA_FILE'
               @ViewBuilder private func cell(_ item:Row) -> some View {
                   switch page {
                   case "me": PersonHeader(person:item,displayName:name(item))
@@ -2154,10 +2410,19 @@ jobs:
                   case "im":
                       let peer = item.obj("conversation").obj("peer").str("id")
                       NavigationLink { Chat(peer:peer,title:title(item)) } label: {
-                          VStack(alignment:.leading) {
-                              Text(title(item)).bold()
-                              Text(item.obj("last_message").str("text")).lineLimit(2).foregroundStyle(.secondary)
-                          }
+                          HStack(spacing:12) {
+                              NorthAvatar(name:title(item),address:owners[peer]?.str("photo_100") ?? "",square:prefs.value.square)
+                              VStack(alignment:.leading,spacing:5) {
+                                  Text(title(item)).font(.headline).lineLimit(1)
+                                  let last = item.obj("last_message").str("text")
+                                  Text(last.isEmpty ? "Вложение":last).lineLimit(2).font(.subheadline).foregroundStyle(.secondary)
+                              }
+                              Spacer()
+                              let count = item.obj("conversation").str("unread_count")
+                              if (Int(count) ?? 0) > 0 {
+                                  Text(count).font(.caption.bold()).foregroundStyle(.white).padding(7).background(Color.accentColor,in:Capsule())
+                              }
+                          }.padding(.vertical,4)
                       }
                   case "services":
                       Button(item.str("title")) { if let id = Int(item.str("id")),id > 0 { client.launch("https://vk.ru/app"+String(id)) } }
@@ -2168,29 +2433,17 @@ jobs:
                           } placeholder:{ Color.gray.opacity(0.15) }.frame(width:54,height:54).clipShape(RoundedRectangle(cornerRadius:prefs.value.square ? 9:27))
                           VStack(alignment:.leading) {
                               Text(name(item)).font(.headline)
-          END_AURORA_FILE
-      - name: Prepare Views.swift part 2
-        shell: bash
-        run: |
-          cat >> Views.swift <<'END_AURORA_FILE'
                               Text(item.str("status").isEmpty ? "ID "+item.str("id") : item.str("status")).font(.caption)
                           }
-                          if page == "friends" { Spacer(); NavigationLink("Чат") { Chat(peer:item.str("id"),title:name(item)) } }
+
                       }
                   }
               }
               var body:some View {
-                  List {
-                      if page == "services" { services }
-                      if client.online && (page != "services" || (catalog && !client.preview)) {
-                          if !client.status.isEmpty { Text(client.status) }
-                          if page != "me" { TextField("Поиск",text:$query) }
-                          if loading { ProgressView() }
-                          if !error.isEmpty { Text(error); Button("Повторить") { Task { await load() } } }
-                          let visible = rows.filter(show)
-                          if visible.isEmpty && error.isEmpty && !loading { Text("Нет доступных записей") }
-                          ForEach(visible.indices,id:\.self) { i in cell(visible[i]) }
-                      }
+                  Group {
+                      if page == "friends" {
+                          PeoplePanel(people:rows,loading:loading,problem:error,retry:{ Task { await load() } })
+                      } else { ordinaryList }
                   }.refreshable { await load() }
                   .onAppear {
                       if page == "im" && lastRevision != client.chatRevision { Task { await load() } }
@@ -2202,6 +2455,35 @@ jobs:
                       }
                       #endif
                   }
+              }
+              private var ordinaryList:some View {
+                  List {
+                      if page == "services" { services }
+                      if client.online && (page != "services" || (catalog && !client.preview)) {
+                          if !client.status.isEmpty { Text(client.status) }
+                          if page != "me" && !rows.isEmpty {
+                              HStack {
+                                  Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                                  TextField("Поиск",text:$query)
+                                  if !query.isEmpty { Button { query = "" } label: { Image(systemName:"xmark.circle.fill") }.buttonStyle(.borderless) }
+                              }
+                          }
+                          if loading { ProgressView() }
+                          if !error.isEmpty {
+                              VStack(alignment:.leading,spacing:12) {
+                                  Label("Раздел недоступен",systemImage:"exclamationmark.circle").font(.headline)
+                                  Text(error).font(.subheadline).foregroundStyle(.secondary)
+                                  Button("Проверить снова") { Task { await load() } }.buttonStyle(.bordered)
+                              }.padding(.vertical,10)
+                          }
+                          let visible = rows.filter(show)
+                          if visible.isEmpty && error.isEmpty && !loading { Text("Нет доступных записей") }
+                          ForEach(visible.indices,id:\.self) { i in
+                              if page == "feed" { Section { cell(visible[i]) } }
+                              else { cell(visible[i]) }
+                          }
+                      }
+                  }.listStyle(.insetGrouped)
               }
               #if targetEnvironment(simulator)
               private func verifyScreen() async {
@@ -2387,6 +2669,11 @@ jobs:
               }
               private func send() {
                   let text = draft.trimmingCharacters(in:.whitespacesAndNewlines)
+          END_AURORA_FILE
+      - name: Prepare Views.swift part 3
+        shell: bash
+        run: |
+          cat >> Views.swift <<'END_AURORA_FILE'
                   guard !text.isEmpty, !sending, Int(peer) != nil else { return }
                   if lastText != text { nonce = Int.random(in:1...2147483647); lastText = text }
                   sending = true
@@ -2434,11 +2721,6 @@ jobs:
                           }.padding(.horizontal)
                       }
                       historyList
-          END_AURORA_FILE
-      - name: Prepare Views.swift part 3
-        shell: bash
-        run: |
-          cat >> Views.swift <<'END_AURORA_FILE'
                       if let value = NativeMedia.command(draft,info:quickInfo,clan:currentClan), !value.isEmpty {
                           Button { draft = value } label: { Text("Подставить · "+value).lineLimit(2) }.padding(.horizontal)
                       }
@@ -2504,7 +2786,7 @@ jobs:
             plutil -insert CFBundleURLTypes -json "[{\"CFBundleURLSchemes\":[\"vk${VK_APP_ID}\"]}]" "$app/Info.plist"
           fi
           echo "Compiling Aurora for iPhone"
-          if ! xcrun --sdk iphoneos swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -O -sdk "$sdk" -target arm64-apple-ios16.0 Aurora.swift Client.swift Views.swift Extras.swift Hub.swift Media.swift -o "$app/Aurora" > "$tmp/compiler.log" 2>&1; then
+          if ! xcrun --sdk iphoneos swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -O -sdk "$sdk" -target arm64-apple-ios16.0 Aurora.swift Client.swift Views.swift Extras.swift Hub.swift Media.swift North.swift -o "$app/Aurora" > "$tmp/compiler.log" 2>&1; then
             cat "$tmp/compiler.log"
             python3 diagnostics.py "$tmp/compiler.log"
             exit 1
@@ -2621,7 +2903,7 @@ jobs:
           cp Info.plist "$app/"
           plutil -replace CFBundleSupportedPlatforms.0 -string iPhoneSimulator "$app/Info.plist"
           sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          if ! xcrun --sdk iphonesimulator swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -sdk "$sdk" -target "$(uname -m)-apple-ios16.0-simulator" Aurora.swift Client.swift Views.swift Extras.swift Hub.swift Media.swift -o "$app/Aurora" > "$tmp/compiler.log" 2>&1; then
+          if ! xcrun --sdk iphonesimulator swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -sdk "$sdk" -target "$(uname -m)-apple-ios16.0-simulator" Aurora.swift Client.swift Views.swift Extras.swift Hub.swift Media.swift North.swift -o "$app/Aurora" > "$tmp/compiler.log" 2>&1; then
             cat "$tmp/compiler.log"
             python3 diagnostics.py "$tmp/compiler.log"
             exit 1
@@ -2679,19 +2961,20 @@ jobs:
           from pathlib import Path
           from hashlib import sha256
           assert sha256(Path('Aurora.swift').read_bytes()).hexdigest() == '7f2862274cf7abbd5d766824217d7ae59bb92646faee770db0407829ba8b4e0b', 'Aurora.swift'
-          assert sha256(Path('Client.swift').read_bytes()).hexdigest() == 'e91ed37975ec2457a1405913c3e2f5c7b11ad34855bffbc9e4cf0c703a7b9323', 'Client.swift'
+          assert sha256(Path('Client.swift').read_bytes()).hexdigest() == 'c93628784391a6e37c816716464b91e2a70f3e96a2078b6b6f51f385ca6d3e7b', 'Client.swift'
           assert sha256(Path('Extras.swift').read_bytes()).hexdigest() == '62b458e6139585113caba8694ebc83476c1b35be267fbe3f767d6cb9fe6bac45', 'Extras.swift'
-          assert sha256(Path('Hub.swift').read_bytes()).hexdigest() == '4ebfbc56e70ef4998ce49a629c3bd53b4ab029193016de7269d4953e88415469', 'Hub.swift'
-          assert sha256(Path('Info.plist').read_bytes()).hexdigest() == 'cec80fefdf61bfc9b8af4fabccbe29e67ac85278b26bc5ce788cc45fa3a73073', 'Info.plist'
-          assert sha256(Path('Media.swift').read_bytes()).hexdigest() == '0841e53c76b420c6ba10c3edb509c069d989162f0561a88a9c95e45b5e80de9b', 'Media.swift'
+          assert sha256(Path('Hub.swift').read_bytes()).hexdigest() == 'be2f196b3de0e352e8f64ab48221e62ed5fa05c4d90828ae42c0da60ea81e178', 'Hub.swift'
+          assert sha256(Path('Info.plist').read_bytes()).hexdigest() == '53da291f10519e34de5cadb8b126a5a1d8393bb7c3a4c949013b706369099e5f', 'Info.plist'
+          assert sha256(Path('Media.swift').read_bytes()).hexdigest() == '85f3462c1eb76d5296d8f92403dd31781ce74166adff8ca5a3ea5b4b9e33c550', 'Media.swift'
+          assert sha256(Path('North.swift').read_bytes()).hexdigest() == '7001b52f45dd069856f9bda61703d74e47d8f9486462224263cd553b12327bc5', 'North.swift'
           assert sha256(Path('Rules.h').read_bytes()).hexdigest() == '9b385a67f5ef3d6478f3d4f47b17e863d15452c60567d66e3339cec575ad9d4b', 'Rules.h'
           assert sha256(Path('TestRules.c').read_bytes()).hexdigest() == 'ca0f73dbeaee4cc24a09d4577b8151c407fcfc5aff52fdb980ef6c35f35640e0', 'TestRules.c'
-          assert sha256(Path('Views.swift').read_bytes()).hexdigest() == 'ada5adefb06e430b59c353635262e29b1878e5061fd151de1211a3a5efc55b77', 'Views.swift'
-          assert sha256(Path('build.sh').read_bytes()).hexdigest() == 'c651ab0eef84c012a39d45f63330d1c16de0d8f3071bc4e1f6843e040a1e0502', 'build.sh'
+          assert sha256(Path('Views.swift').read_bytes()).hexdigest() == '7a60880ac4fadf275cfe497ad9d73d30f00976aef23ebc18e1dc58076a2ea720', 'Views.swift'
+          assert sha256(Path('build.sh').read_bytes()).hexdigest() == 'cd27900593da9bd2c20d2b086223dc5dfca794c2ac6871af9d3a5ce6059018fb', 'build.sh'
           assert sha256(Path('check_links.py').read_bytes()).hexdigest() == '51b0bbc1763e061d8320122321b8d3de1f85428af00b801adbe7055bf261a453', 'check_links.py'
           assert sha256(Path('diagnostics.py').read_bytes()).hexdigest() == '4853d322e25543209a11fed184b8b9d0b357cbca7f4a58cf8181468be86f3017', 'diagnostics.py'
           assert sha256(Path('icons.py').read_bytes()).hexdigest() == 'c87bdd84f3de832b92a0b7f099735283360979bbb9f66c6671a2fddc74025f78', 'icons.py'
-          assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == 'f508ee98027050a7dcd130dd2e770bce5a08b57d65c939f72104296abd9914da', 'simulator.sh'
+          assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == 'cd21f7a43b444f907615cfd8f4f829630eee2199bcbc7d39e6e47e9793c7b5ca', 'simulator.sh'
           print('Verified all source files')
           END_HASH
       - name: Build
