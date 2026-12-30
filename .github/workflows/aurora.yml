@@ -39,20 +39,32 @@ jobs:
               let amount: Double
               let speed: Double
               var body: some View {
-                  TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
-                      Canvas { ctx, size in
-                          let t = tick.date.timeIntervalSinceReferenceDate
-                          for i in 0..<Int(amount) {
-                              let k = Double(i)
-                              let r = 1.4 + Double(i % 4)
-                              let x = (k * 0.618).truncatingRemainder(dividingBy: 1) * size.width + 12 * sin(t + k)
-                              let y = (t * speed * (19 + r * 9) + k * 113).truncatingRemainder(dividingBy: size.height + 8) - 4
-                              let dot = Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r))
-                              ctx.fill(dot, with: .color(.white.opacity(0.78)))
-                              ctx.stroke(dot, with: .color(.cyan.opacity(0.4)), lineWidth: 0.6)
-                          }
-                      }
+                  TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { tick in
+                      SnowFrame(seconds: tick.date.timeIntervalSinceReferenceDate, count: Int(amount), speed: speed)
                   }.allowsHitTesting(false).accessibilityHidden(true)
+              }
+          }
+
+          struct SnowFrame: View {
+              let seconds: Double
+              let count: Int
+              let speed: Double
+              var body: some View {
+                  Canvas { context, size in
+                      draw(&context, size)
+                  }
+              }
+              private func draw(_ ctx: inout GraphicsContext, _ size: CGSize) {
+                  let fill = GraphicsContext.Shading.color(Color.white.opacity(0.78))
+                  let edge = GraphicsContext.Shading.color(Color.cyan.opacity(0.4))
+                  for i in 0..<max(0,min(120,count)) {
+                      let f = auSnow(Int32(i), seconds, speed, Double(size.width), Double(size.height))
+                      let side = CGFloat(f.size)
+                      let rect = CGRect(x: CGFloat(f.x), y: CGFloat(f.y), width: side, height: side)
+                      let dot = Path(ellipseIn: rect)
+                      ctx.fill(dot, with: fill)
+                      ctx.stroke(dot, with: edge, lineWidth: 0.6)
+                  }
               }
           }
 
@@ -124,7 +136,7 @@ jobs:
                           if !bookmarks.isEmpty { TextField("Поиск по адресу", text:$searchLinks) }
                           ForEach(bookmarks.filter { searchLinks.isEmpty || $0.localizedCaseInsensitiveContains(searchLinks) }, id: \.self) { link in
                               Button(link) {
-                                  if !client.preview { client.launch(link) }
+                                  if client.preview { searchLinks = link } else { client.launch(link) }
                               }.foregroundStyle(client.preview ? Color.primary : Color.accentColor).swipeActions {
                                   Button("Удалить", role: .destructive) { links = bookmarks.filter { $0 != link }.joined(separator: "\n") }
                               }
@@ -168,7 +180,7 @@ jobs:
               var body: some View {
                   NavigationStack {
                       Form {
-                          Section("Aurora 6") {
+                          Section("Aurora 6.3") {
                               NavigationLink("Аккаунты VK ID") { Accounts() }
                               NavigationLink("Музыка с iPhone") { LibraryPlayer() }
                               NavigationLink("Клан, уровни и монеты") { ClanScreen() }
@@ -271,6 +283,19 @@ jobs:
               func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
           }
 
+          struct CoverDots: View {
+              let size: CGSize
+              var body: some View {
+                  ForEach(0..<24, id: \.self) { i in
+                      let side = CGFloat(2 + i % 4)
+                      let x = size.width * CGFloat((i * 37) % 97) / CGFloat(97)
+                      let y = size.height * CGFloat((i * 23) % 79) / CGFloat(100)
+                      Circle().fill(Color.white.opacity(0.54)).frame(width: side, height: side)
+                          .position(x: x, y: y)
+                  }
+              }
+          }
+
           struct Cover: View {
               let photo: UIImage?
               let name: String
@@ -286,11 +311,7 @@ jobs:
                                   .frame(width: geo.size.width, height: geo.size.height).clipped()
                           }
                           LinearGradient(colors: [.clear, .black.opacity(square ? 0.55 : 0.16), .black.opacity(0.82)], startPoint: .top, endPoint: .bottom)
-                          ForEach(0..<24, id: \.self) { i in
-                              Circle().fill(.white.opacity(0.54)).frame(width: CGFloat(2 + i % 4), height: CGFloat(2 + i % 4))
-                                  .position(x: geo.size.width * CGFloat(i * 37 % 97) / 97,
-                                            y: geo.size.height * CGFloat(i * 23 % 79) / 100)
-                          }
+                          CoverDots(size: geo.size)
                           VStack(alignment: square ? .center : .leading, spacing: 5) {
                               Image(systemName: "snowflake").font(.title2)
                               Text(name.isEmpty ? "С Новым годом!" : name).font(.title.bold())
@@ -304,17 +325,17 @@ jobs:
 
           struct Replies: View {
               @AppStorage("draft") var draft = ""
+          END_AURORA_FILE
+      - name: Prepare Aurora.swift part 2
+        shell: bash
+        run: |
+          cat >> Aurora.swift <<'END_AURORA_FILE'
               @AppStorage("info") var info = "Расскажи о себе ✨"
               @AppStorage("clan") var clan = "Играем сегодня? ❄️"
               @AppStorage("busy") var busy = "Сейчас занят, отвечу позже"
               @State private var copied = ""
               private func row(_ title: String, _ value: Binding<String>) -> some View {
                   Section(title) {
-          END_AURORA_FILE
-      - name: Prepare Aurora.swift part 2
-        shell: bash
-        run: |
-          cat >> Aurora.swift <<'END_AURORA_FILE'
                       TextField("Введи текст", text: value, axis: .vertical).lineLimit(1...8)
                       Text("\(value.wrappedValue.count) символов").font(.caption)
                       Button("Скопировать") {
@@ -581,6 +602,11 @@ jobs:
                    .onChange(of:phase) { if $0 == .background { stop(); silence() } }
                    .onReceive(Timer.publish(every:0.5,on:.main,in:.common).autoconnect()) { _ in
                        if let recorder {
+          END_AURORA_FILE
+      - name: Prepare Aurora.swift part 3
+        shell: bash
+        run: |
+          cat >> Aurora.swift <<'END_AURORA_FILE'
                            time = Int(recorder.currentTime)
                            if !recorder.isRecording { stop() }
                        }
@@ -592,11 +618,6 @@ jobs:
 
           struct ReplyReminder: View {
               @State private var minutes = 15
-          END_AURORA_FILE
-      - name: Prepare Aurora.swift part 3
-        shell: bash
-        run: |
-          cat >> Aurora.swift <<'END_AURORA_FILE'
               @State private var status = ""
               @State private var working = false
               private let center = UNUserNotificationCenter.current()
@@ -934,6 +955,7 @@ jobs:
                   guard let url = URL(string:address), url.scheme == "https", ["vk.ru","vk.com","calls.vk.com","vkvideo.ru"].contains(url.host ?? ""),url.user == nil,url.password == nil, url.port == nil else { delivery = "Адрес не поддерживается."; return }
                   delivery = "Запрашиваем открытие…"
                   UIApplication.shared.open(url,options:[.universalLinksOnly:true]) { [weak self] ok in
+                      if !ok, url.host == "vkvideo.ru" { self?.launch("https://vk.ru/video"); return }
                       if !ok, url.host == "vk.ru", var other = URLComponents(url:url,resolvingAgainstBaseURL:false) {
                           other.host = "vk.com"
                           if let backup = other.url { self?.launch(backup.absoluteString); return }
@@ -947,6 +969,7 @@ jobs:
         shell: bash
         run: |
           cat > Extras.swift <<'END_AURORA_FILE'
+          import Combine
           import SwiftUI
           import AVFoundation
           import UniformTypeIdentifiers
@@ -1062,7 +1085,7 @@ jobs:
                   List {
                       Section {
                           Button { picking = true } label: { Label("Выбрать треки в Файлах",systemImage:"folder.badge.plus") }
-                          if let audio {
+                          if let audio, files.indices.contains(index) {
                               Text(files[index].deletingPathExtension().lastPathComponent).font(.headline)
                               Slider(value:Binding(get:{ elapsed },set:{ value in audio.currentTime = value; elapsed = value }), in:0...max(0.1,audio.duration))
                               HStack { Text(clock(elapsed)); Spacer(); Text(clock(audio.duration)) }.font(.caption.monospacedDigit())
@@ -1134,7 +1157,7 @@ jobs:
               var badges = ["❄️"]
               var badge = "❄️"
               var level:Int { auLevel(xp) }
-              var summary:String { badge+" ["+tag+"] "+name+" · уровень "+String(level)+" · участников "+String(members.count) }
+              var summary:String { "\(badge) [\(tag)] \(name) · уровень \(level) · участников \(members.count)" }
               mutating func award(_ key:String, day:String) {
                   guard let today = Int(day), today >= (Int(lastDay) ?? 0) else { return }
                   if day != lastDay { completed = []; lastDay = day }
@@ -1262,13 +1285,13 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.6.1</string>
+          	<string>0.6.3</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>8</string>
+          	<string>9</string>
           	<key>LSRequiresIPhoneOS</key>
           	<true/>
           	<key>MinimumOSVersion</key>
@@ -1298,6 +1321,14 @@ jobs:
           #define AURORA_RULES
           #include <stdbool.h>
           #include <limits.h>
+          #include <math.h>
+          typedef struct { double x,y,size; } AuFlake;
+          static inline AuFlake auSnow(int index,double seconds,double speed,double width,double height) {
+              double size = 1.4 + (index % 4);
+              double x = fmod(index * 0.618, 1.0) * width + 12.0 * sin(seconds + index);
+              double y = fmod(seconds * speed * (19.0 + size * 9.0) + index * 113.0, height + 8.0) - 4.0;
+              return (AuFlake){x,y,size};
+          }
           #include <string.h>
 
           // Text and comma-separated phrases arrive in the same case from Swift.
@@ -1408,17 +1439,27 @@ jobs:
               CHECK(auLikeCount(5,0,1)==6);
               CHECK(auLikeCount(5,1,1)==5);
               CHECK(auLikeCount(LONG_MAX,0,1)==LONG_MAX);
-              printf("Likes: %d passed\nTotal: %d passed\n",tests-prior,tests);
+              printf("Likes: %d passed\n",tests-prior);
+              prior=tests;
+              double widths[]={0,320,390,844}, heights[]={0,568,844,390};
+              for (int j=0;j<4;j++) for(int k=1;k<=8;k++) for(int i=0;i<120;i++){
+                  AuFlake f=auSnow(i,820000000.5,k*0.25,widths[j],heights[j]);
+                  CHECK(f.x>=-12 && f.x<=widths[j]+12 && f.y>=-4 && f.y<heights[j]+4 && f.size>=1.4 && f.size<=4.4);
+              }
+              AuFlake a=auSnow(0,0,1,390,844), b=auSnow(0,1,1,390,844), c=auSnow(0,1,2,390,844);
+              CHECK(fabs((c.y-a.y)-2*(b.y-a.y))<1e-8 && b.y>a.y);
+              printf("Snow: %d passed\nTotal: %d passed\n",tests-prior,tests);
           }
           END_AURORA_FILE
       - name: Prepare Views.swift part 1
         shell: bash
         run: |
           cat > Views.swift <<'END_AURORA_FILE'
+          import Combine
           import SwiftUI
           let destinations = ["feed":"Лента","friends":"Друзья","groups":"Группы","services":"Сервисы","im":"Чаты","me":"Профиль"]
           private let symbols = ["feed":"newspaper","friends":"person.2","groups":"person.3","services":"square.grid.2x2","im":"bubble.left.and.bubble.right","me":"person.crop.circle"]
-          private let links = ["Музыка":"https://vk.ru/music","Клипы":"https://vk.ru/clips","Видео":"https://vkvideo.ru/","Звонки":"https://calls.vk.com/","Мини-приложения":"https://vk.ru/apps"]
+          private let links = ["Музыка":"https://vk.ru/music","Клипы":"https://vk.ru/clips","Видео":"https://vkvideo.ru/","Звонки":"https://vk.ru/calls","Мини-приложения":"https://vk.ru/apps"]
           private func name(_ row:Row) -> String {
               if !row.str("name").isEmpty { return row.str("name") }
               return (row.str("first_name")+" "+row.str("last_name")).trimmingCharacters(in:.whitespaces)
@@ -1656,15 +1697,29 @@ jobs:
                       await load()
                       #if targetEnvironment(simulator)
                       if client.preview && ProcessInfo.processInfo.arguments.contains("--check-"+page) && error.isEmpty {
-                          if page == "services" && links.count != 5 { return }
+                          if page == "services" {
           END_AURORA_FILE
       - name: Prepare Views.swift part 2
         shell: bash
         run: |
           cat >> Views.swift <<'END_AURORA_FILE'
+                              guard links.count == 5, links["Звонки"] == "https://vk.ru/calls" else { return }
+                              for address in links.values {
+                                  guard let url = URL(string:address), url.scheme == "https", url.host != nil else { return }
+                              }
+                          }
                           if ["me","groups","friends"].contains(page) && rows.count != 1 { return }
                           if page == "feed" {
                               guard rows.count == 3 else { return }
+                              do {
+                                  for action in ["likes.add","likes.delete"] {
+                                      _ = try await client.api(action,["item_id":"1"])
+                                      let feed = try await client.api("newsfeed.get") as? Row
+                                      let likes = feed?.rows("items").first?.obj("likes")
+                                      let expected = action == "likes.add" ? "15" : "14"
+                                      guard likes?.str("count") == expected else { return }
+                                  }
+                              } catch { return }
                               let test = rows[0].str("text").lowercased()
                               guard !auVisible(test,"катка","",false,false,false,false,false,false,false) else { return }
                           }
@@ -1802,8 +1857,7 @@ jobs:
                       } catch { self.error = error.localizedDescription }
                   }
               }
-              var body:some View {
-                  VStack {
+              private var historyList: some View {
                       ScrollViewReader { reader in
                           ScrollView {
                               LazyVStack {
@@ -1816,7 +1870,7 @@ jobs:
                                           if let url = URL(string:photo(m)),url.scheme == "https" {
                                               AsyncImage(url:url) { image in image.resizable().scaledToFit() } placeholder:{ ProgressView() }
                                           } else if let voice = m.rows("attachments").first(where: { $0.str("type") == "audio_message" }) {
-                                              VoicePlayback(clip:voice.obj("audio_message"))
+                                              VoicePlayback(clip:voice.obj("audio_message")).id(m.str("id"))
                                           } else if !m.rows("attachments").isEmpty { Text("Вложение").italic() }
                                           if let seconds = Double(m.str("date")) { Text(Date(timeIntervalSince1970:seconds),style:.time).font(.caption2) }
                                       }.padding(10).background(own ? Color.blue.opacity(0.18):Color.gray.opacity(0.14),in:RoundedRectangle(cornerRadius:15))
@@ -1825,6 +1879,10 @@ jobs:
                               }.padding()
                           }.onChange(of:messages.last?.str("id")) { _ in if !messages.isEmpty { reader.scrollTo(messages.count-1,anchor:.bottom) } }
                       }
+              }
+              var body:some View {
+                  VStack {
+                      historyList
                       if !error.isEmpty { Text(error).font(.caption).padding(.horizontal) }
                       HStack {
                           Menu {
@@ -1865,7 +1923,7 @@ jobs:
           cd "$(dirname "$0")"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          cc -std=c11 -O2 -Wall -Wextra -Werror TestRules.c -o "$tmp/rules"
+          cc -std=c11 -O2 -Wall -Wextra -Werror TestRules.c -lm -o "$tmp/rules"
           "$tmp/rules"
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           app="$tmp/Payload/Aurora.app"
@@ -1882,7 +1940,12 @@ jobs:
             plutil -insert CFBundleURLTypes -json "[{\"CFBundleURLSchemes\":[\"vk${VK_APP_ID}\"]}]" "$app/Info.plist"
           fi
           echo "Compiling Aurora for iPhone"
-          xcrun --sdk iphoneos swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -O -sdk "$sdk" -target arm64-apple-ios16.0 Aurora.swift Client.swift Views.swift Extras.swift -o "$app/Aurora"
+          if ! xcrun --sdk iphoneos swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -O -sdk "$sdk" -target arm64-apple-ios16.0 Aurora.swift Client.swift Views.swift Extras.swift -o "$app/Aurora" > "$tmp/compiler.log" 2>&1; then
+            cat "$tmp/compiler.log"
+            python3 diagnostics.py "$tmp/compiler.log"
+            exit 1
+          fi
+          cat "$tmp/compiler.log"
           plutil -lint "$app/Info.plist"
           (cd "$tmp" && zip -qr Aurora-unsigned.ipa Payload)
           mv "$tmp/Aurora-unsigned.ipa" .
@@ -1891,21 +1954,54 @@ jobs:
         shell: bash
         run: |
           cat > check_links.py <<'END_AURORA_FILE'
-          import os,json,urllib.request,concurrent.futures
-          hosts=['vk.ru','vk.com','vkvideo.ru','calls.vk.com']
+          import os,json,urllib.request,concurrent.futures,subprocess,fnmatch
+          routes={'vk.ru':['/music','/clips','/calls','/apps','/app123','/video'],'vk.com':['/music','/clips','/calls','/apps','/app123','/video'],'vkvideo.ru':['/']}
+          def read(raw):
+              if raw.startswith(b'0'):
+                  # Inspect public route metadata only. CMS signature checked, no trust decision.
+                  raw=subprocess.run(['openssl','smime','-verify','-noverify','-inform','DER'],input=raw,check=True,capture_output=True).stdout
+              return json.loads(raw)['applinks']['details']
+          def match(d,path):
+              for entry in d.get('components',d.get('paths',[])):
+                  if isinstance(entry,str):
+                      pat=entry[4:] if entry.startswith('NOT ') else entry
+                      if fnmatch.fnmatchcase(path,pat): return not entry.startswith('NOT ')
+                  elif '/' in entry and '?' not in entry and '#' not in entry and fnmatch.fnmatchcase(path,entry['/']):
+                      return not entry.get('exclude',False)
+              return False
+          def report(host,raw):
+              details=read(raw)
+              lines=[]
+              for path in routes[host]:
+                  ids=set()
+                  for d in details:
+                      if match(d,path):
+                          for app in d.get('appIDs',[d.get('appID','')]):
+                              if '.dev.' not in app:ids.add(app.partition('.')[2])
+                  lines.append(host+path+' → '+(', '.join(sorted(ids)) or 'нет совпадений'))
+              return '\n'.join(lines)
           def check(host):
               try:
-                  with urllib.request.urlopen('https://app-site-association.cdn-apple.com/a/v1/'+host,timeout=10) as r:
-                      data=json.load(r)
-                  n=len(data.get('applinks',{}).get('details',[]))
-                  return f'{host} — записей applinks в CDN Apple: {n}'
+                  with urllib.request.urlopen('https://app-site-association.cdn-apple.com/a/v1/'+host,timeout=15) as r:
+                      return report(host,r.read())
               except Exception as e: return f'{host} — не удалось проверить ({type(e).__name__})'
           if __name__=='__main__':
-              with concurrent.futures.ThreadPoolExecutor(4) as pool:
-                  report='### Ассоциации доменов с приложениями\n\n'+'\n'.join('- '+v for v in pool.map(check,hosts))+'\n\nОткрытие конкретных экранов проверяется на iPhone.\n'
-              print(report)
+              with concurrent.futures.ThreadPoolExecutor(3) as pool:
+                  result='### Совпадения по путям ссылок в данных Apple CDN\n\n'+'\n'.join('- '+v for block in pool.map(check,routes) for v in block.splitlines())+'\n\nФактическое открытие проверяется на iPhone.\n'
+              print(result)
               if os.getenv('GITHUB_STEP_SUMMARY'):
-                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(report)
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(result)
+          END_AURORA_FILE
+      - name: Prepare diagnostics.py part 1
+        shell: bash
+        run: |
+          cat > diagnostics.py <<'END_AURORA_FILE'
+          import sys
+          from pathlib import Path
+          lines=Path(sys.argv[1]).read_text(errors='replace').splitlines()
+          errors=[s for s in lines if 'error:' in s and '|' not in s]
+          for line in (errors or lines[-2:])[:8]:
+              print('::error::'+line[:600].replace('%','%25'))
           END_AURORA_FILE
       - name: Prepare icons.py part 1
         shell: bash
@@ -1957,10 +2053,16 @@ jobs:
           )
           app="$tmp/Aurora.app"
           mkdir -p "$app"
+          python3 icons.py "$app"
           cp Info.plist "$app/"
           plutil -replace CFBundleSupportedPlatforms.0 -string iPhoneSimulator "$app/Info.plist"
           sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          xcrun --sdk iphonesimulator swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -sdk "$sdk" -target "$(uname -m)-apple-ios16.0-simulator" Aurora.swift Client.swift Views.swift Extras.swift -o "$app/Aurora"
+          if ! xcrun --sdk iphonesimulator swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -sdk "$sdk" -target "$(uname -m)-apple-ios16.0-simulator" Aurora.swift Client.swift Views.swift Extras.swift -o "$app/Aurora" > "$tmp/compiler.log" 2>&1; then
+            cat "$tmp/compiler.log"
+            python3 diagnostics.py "$tmp/compiler.log"
+            exit 1
+          fi
+          cat "$tmp/compiler.log"
           codesign --force --sign - "$app"
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$app"
@@ -1987,17 +2089,18 @@ jobs:
           python3 - <<'END_HASH'
           from pathlib import Path
           from hashlib import sha256
-          assert sha256(Path('Aurora.swift').read_bytes()).hexdigest() == '9185783f25d5049c55360134b5c3eb542ba68ac1cd098f642750da202a6422a5', 'Aurora.swift'
-          assert sha256(Path('Client.swift').read_bytes()).hexdigest() == '5c0348d19a73e100e394de1dca57cded81e4c4476624456b0880a5324c748d90', 'Client.swift'
-          assert sha256(Path('Extras.swift').read_bytes()).hexdigest() == 'ae0c2b9390009a7ed4a8ccf670cac4c67239bf9e4ae9945e04b3f03d5286e5e1', 'Extras.swift'
-          assert sha256(Path('Info.plist').read_bytes()).hexdigest() == '1e9bd9112f8935bc1c40cb96b4f75ee2f372aab94eb97cf6785932cc36525bf6', 'Info.plist'
-          assert sha256(Path('Rules.h').read_bytes()).hexdigest() == 'e89cc4bcdf8ca524143b16007255c3dc60a80dfcaae0d5e92c4ddf0871f024fb', 'Rules.h'
-          assert sha256(Path('TestRules.c').read_bytes()).hexdigest() == '4cd5a743a904b8b1490266feefe150d54884c5846bf145e99223504f3cf16fd6', 'TestRules.c'
-          assert sha256(Path('Views.swift').read_bytes()).hexdigest() == '4d5622ceed2ab60256d89727da647bd5ef98af5199f096ec2906c669da3d8a76', 'Views.swift'
-          assert sha256(Path('build.sh').read_bytes()).hexdigest() == '1f8ff271261dcb4d87330c426a89e662560bb5e9a004f3f96aae23c740a20f93', 'build.sh'
-          assert sha256(Path('check_links.py').read_bytes()).hexdigest() == 'e80f6d59adf4ee727c3b95909736322d072f922bb66239fc2e6d86d626f42ca9', 'check_links.py'
+          assert sha256(Path('Aurora.swift').read_bytes()).hexdigest() == 'e37fb9a5e0d2e1fe3faeb24513875204a0b1d116b3307c8f231e6c7b4ca0d382', 'Aurora.swift'
+          assert sha256(Path('Client.swift').read_bytes()).hexdigest() == '5e41034798531139ab6b2fb26cae0146e4c4ce70d5ce7c0e6af6c2d9747bf4c9', 'Client.swift'
+          assert sha256(Path('Extras.swift').read_bytes()).hexdigest() == '05e3719b84918fe886046b724dd07d44a2962f511d393084aa15ad196c0c03b4', 'Extras.swift'
+          assert sha256(Path('Info.plist').read_bytes()).hexdigest() == '068b89a706e957a3f61001500bde4d41993c3f896908afc809ad3a5c29f2f53e', 'Info.plist'
+          assert sha256(Path('Rules.h').read_bytes()).hexdigest() == '9b385a67f5ef3d6478f3d4f47b17e863d15452c60567d66e3339cec575ad9d4b', 'Rules.h'
+          assert sha256(Path('TestRules.c').read_bytes()).hexdigest() == 'ca0f73dbeaee4cc24a09d4577b8151c407fcfc5aff52fdb980ef6c35f35640e0', 'TestRules.c'
+          assert sha256(Path('Views.swift').read_bytes()).hexdigest() == 'd4155a9744fab6a49e4f243023dd0d70b0602d9104d7822f20206eeb914f1267', 'Views.swift'
+          assert sha256(Path('build.sh').read_bytes()).hexdigest() == 'b7449d717f9a5185d2fd747447169853f6f19be67331cd168c52fa08d7a71380', 'build.sh'
+          assert sha256(Path('check_links.py').read_bytes()).hexdigest() == '51b0bbc1763e061d8320122321b8d3de1f85428af00b801adbe7055bf261a453', 'check_links.py'
+          assert sha256(Path('diagnostics.py').read_bytes()).hexdigest() == '4853d322e25543209a11fed184b8b9d0b357cbca7f4a58cf8181468be86f3017', 'diagnostics.py'
           assert sha256(Path('icons.py').read_bytes()).hexdigest() == 'c87bdd84f3de832b92a0b7f099735283360979bbb9f66c6671a2fddc74025f78', 'icons.py'
-          assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == '32a65da5984d4f7665dbb9336fa5121dfccc5eba53070c3773f710c45e380598', 'simulator.sh'
+          assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == '4597f349333b7cc46161c514e96c1f6d7d22e058a1791434acadf3c030ecf768', 'simulator.sh'
           print('Verified all source files')
           END_HASH
       - name: Build
