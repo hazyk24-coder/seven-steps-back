@@ -11,8 +11,8 @@ name: Aurora Native
 permissions: {}
 jobs:
   build:
-    runs-on: macos-15-intel
-    timeout-minutes: 40
+    runs-on: macos-26
+    timeout-minutes: 65
     steps:
       - name: Prepare Aurora.swift part 1
         shell: bash
@@ -65,6 +65,7 @@ jobs:
           }
 
           struct Door: View {
+              @AppStorage("aurora.day") private var daylight = false
               @StateObject private var prefs = Preferences()
               @State private var unlocked = false
               @State private var busy = false
@@ -90,7 +91,7 @@ jobs:
                       }
                   }.onChange(of: phase) { value in
                       if value == .background { epoch += 1; unlocked = false; busy = false }
-                  }.preferredColorScheme(prefs.value.oled ? .dark : nil)
+                  }.preferredColorScheme(prefs.value.oled ? .dark : (daylight ? .light : nil))
               }
           }
           struct Card: View {
@@ -176,7 +177,8 @@ jobs:
               var body: some View {
                   NavigationStack {
                       Form {
-                          Section("Aurora 7") {
+                          PolarSettings(flakes:$flakes,palette:$palette)
+                          Section("Aurora 9") {
                               NavigationLink("Аккаунты VK ID") { Accounts() }
                               NavigationLink("Музыка с iPhone") { LibraryPlayer() }
                               NavigationLink("Клан, уровни и монеты") { ClanScreen() }
@@ -311,12 +313,12 @@ jobs:
                           VStack(alignment: square ? .center : .leading, spacing: 5) {
                               Image(systemName: "snowflake").font(.title2)
                               Text(name.isEmpty ? "С Новым годом!" : name).font(.title.bold())
-                              if !status.isEmpty { Text(status).font(.headline) }
           END_AURORA_FILE
       - name: Prepare Aurora.swift part 2
         shell: bash
         run: |
           cat >> Aurora.swift <<'END_AURORA_FILE'
+                              if !status.isEmpty { Text(status).font(.headline) }
                           }.lineLimit(1).minimumScaleFactor(0.45).foregroundStyle(.white)
                               .padding(square ? geo.size.width * 0.17 : 16)
                       }.frame(width: geo.size.width, height: geo.size.height).clipped()
@@ -586,13 +588,13 @@ jobs:
                        Button("Отмена",role:.cancel){}
                        Button("Отправить") {
                            guard let peer, let file else { return }
-                           uploading = true
-                           Task {
           END_AURORA_FILE
       - name: Prepare Aurora.swift part 3
         shell: bash
         run: |
           cat >> Aurora.swift <<'END_AURORA_FILE'
+                           uploading = true
+                           Task {
                                defer { uploading = false }
                                do { try await client.sendRecording(file,peer:peer,nonce:nonce); dismiss() }
                                catch { warning = error.localizedDescription }
@@ -746,8 +748,12 @@ jobs:
                   let mode = ticket?.source == "SDK" ? "VK ID SDK 3.0.0" : "PKCE"
                   return mode+"\nЗапрошено — "+AccessSummary.describe(ticket?.requested)+"\nВернул VK ID — "+AccessSummary.describe(ticket?.granted)
               }
-              var hasFriendsScope:Bool {
-                  (ticket?.granted ?? "").split { $0.isWhitespace || $0 == "," }.contains("friends")
+              var approved:Set<String> { AccessPlan.parse(ticket?.granted) }
+              func additionalRequest(_ choices:Set<String>) -> String {
+                  AccessPlan.request(choices,keeping:ticket?.granted)
+              }
+              private func refuse(_ message:String) {
+                  status = message + (online ? " Aurora оставила прежнюю сессию." : "")
               }
               private let network = URLSession(configuration:.ephemeral,delegate:NoRedirect(),delegateQueue:nil)
               override init() {
@@ -879,6 +885,11 @@ jobs:
                   request.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type")
                   request.httpBody = Data(form(params).utf8)
                   let (data,response) = try await network.data(for:request)
+                  if let http = response as? HTTPURLResponse, (400..<500).contains(http.statusCode),
+                     address == "https://id.vk.ru/oauth2/auth",
+                     let body = (try? JSONSerialization.jsonObject(with:data)) as? Row, !body.str("error").isEmpty {
+                      throw Failure(AccessPlan.failure(body.str("error")))
+                  }
                   guard let http = response as? HTTPURLResponse,(200..<300).contains(http.statusCode),
                         let row = (try? JSONSerialization.jsonObject(with:data)) as? Row else { throw Failure("Сервис ВК не вернул данные. Проверь подключение и регистрацию приложения.") }
                   return row
@@ -891,6 +902,18 @@ jobs:
                       self.status = "Выбран другой аккаунт. Текущий вход сохранён."
                       return
                   }
+                  if online, let current = ticket, current.until > Date() {
+                      let existing = AccessPlan.parse(current.granted).intersection(AccessPlan.options)
+                      let wanted = AccessPlan.parse(t.requested).intersection(AccessPlan.options)
+                      let confirmed = AccessPlan.parse(t.granted)
+                      if !existing.isSubset(of:confirmed) {
+                          refuse("Новый ответ VK ID не подтверждает прежние права."); return
+                      }
+                      if !wanted.subtracting(existing).isEmpty && wanted.subtracting(existing).isDisjoint(with:confirmed) {
+                          refuse(AccessPlan.warning(t.requested,returned:t.granted)); return
+                      }
+                  }
+                  status = AccessPlan.warning(t.requested,returned:t.granted)
                   self.ticket = t
                   self.selected = ""
                   self.persistIndex()
@@ -922,6 +945,11 @@ jobs:
                   }
               }
               func login(_ scope:String) {
+          END_AURORA_FILE
+      - name: Prepare Client.swift part 2
+        shell: bash
+        run: |
+          cat >> Client.swift <<'END_AURORA_FILE'
                   guard !busy, (Int(app) ?? 0) > 0 else { return }
                   do {
                       let verifier = try randomKey(), state = try randomKey()
@@ -941,21 +969,19 @@ jobs:
                                   self.status = "Вход отменён или VK ID не вернул подтверждение."; return
                               }
                               func value(_ key:String) -> String { parts.first { $0.name == key }?.value ?? "" }
-          END_AURORA_FILE
-      - name: Prepare Client.swift part 2
-        shell: bash
-        run: |
-          cat >> Client.swift <<'END_AURORA_FILE'
-                              guard value("state") == state, !value("code").isEmpty, !value("device_id").isEmpty else {
+                              guard value("state") == state else { self.refuse("Не удалось проверить ответ VK ID."); return }
+                              if !value("error").isEmpty { self.refuse(AccessPlan.failure(value("error"))); return }
+                              guard !value("code").isEmpty, !value("device_id").isEmpty else {
                                   self.status = "Вход не подтверждён. Проверь права приложения в VK ID."; return
                               }
                               do {
                                   let data = try await self.post("https://id.vk.ru/oauth2/auth",["grant_type":"authorization_code","client_id":self.app,"redirect_uri":callback,"code":value("code"),"device_id":value("device_id"),"state":state,"code_verifier":verifier])
                                   guard epoch == self.generation else { return }
+                                  if !data.str("error").isEmpty { self.refuse(AccessPlan.failure(data.str("error"))); return }
                                   guard !data.str("access_token").isEmpty, data.str("state").isEmpty || data.str("state") == state else { throw Failure("VK ID отклонил вход. Проверь настройки приложения.") }
                                   let t = Ticket(source:"PKCE",requested:scope,granted:data["scope"] as? String,access:data.str("access_token"),until:Date().addingTimeInterval(Double(data.str("expires_in")) ?? 3600),app:self.app)
                                   self.accept(t,account:data.str("user_id"))
-                              } catch { self.status = error.localizedDescription }
+                              } catch { if self.generation == epoch { self.status = error.localizedDescription } }
                           }
                       }
                       sheet.prefersEphemeralWebBrowserSession = !accounts.isEmpty
@@ -1003,7 +1029,7 @@ jobs:
                   try await refreshSDK()
                   guard let ticket, ticket.until > Date() else { logout(); throw Failure("Войди через VK ID ещё раз.") }
                   let epoch = generation
-                  var body = fields
+                  var body = WallSources.explicitOwner(method,fields,selected)
                   body["v"] = "5.199"; body["access_token"] = ticket.access
                   let result = try await post("https://api.vk.ru/method/"+method,body)
                   guard epoch == generation else { throw CancellationError() }
@@ -1018,7 +1044,7 @@ jobs:
                           guard epoch == generation else { throw CancellationError() }
                           if let profile = ProfileData.basic(info), selected.isEmpty || profile.str("id") == selected { return [profile] }
                       }
-                      throw MethodDenied(code:1051,reason:"ВК отклонил "+method+" для этого типа профиля (1051).")
+                      throw MethodDenied(code:1051,reason:"ВК отклонил "+method+" для текущей сессии (1051).")
                   }
                   if code == "5" { logout(); status = "Сессия истекла. Войди снова."; throw Failure(status) }
                   if ["7","15","27","28","900","901","902"].contains(code) {
@@ -1026,6 +1052,34 @@ jobs:
                   }
                   if code == "6" { throw MethodDenied(code:6,reason:"Слишком много запросов. Сделай паузу и повтори.") }
                   throw MethodDenied(code:Int(code) ?? 0,reason:"ВК отклонил "+method+" (код "+code+"). Проверь права приложения.")
+              }
+              func publicWalls(_ sources:[String]) async throws -> (Row,[String]) {
+                  let session = generation
+                  var entries:[Row] = [], profiles:[Row] = [], groups:[Row] = []
+                  var failures:[String] = []
+                  var success = false
+                  for (index,source) in sources.prefix(6).enumerated() {
+                      if index > 0 { try await Task.sleep(nanoseconds:500_000_000) }
+                      try Task.checkCancellation()
+                      guard session == generation else { throw CancellationError() }
+                      do {
+                          let params = ["domain":source,"count":"20","filter":"owner","extended":"1"]
+                          guard let response = try await api("wall.get",params) as? Row, let rows = response["items"] as? [Row] else {
+                              throw Failure("ВК вернул неизвестный формат стены.")
+                          }
+                          entries += rows
+                          profiles += response.rows("profiles")
+                          groups += response.rows("groups")
+                          success = true
+                      } catch let denied as MethodDenied {
+                          failures.append(source+" ("+String(denied.code)+")")
+                          if denied.code == 1051 || denied.code == 6 { break }
+                      }
+                  }
+                  guard session == generation else { throw CancellationError() }
+                  guard success else { throw Failure("ВК не вернул записи wall.get. "+failures.joined(separator:", ")) }
+                  let response:Row = ["items":WallSources.posts(entries),"profiles":profiles,"groups":groups]
+                  return (response,failures)
               }
               func sendRecording(_ file:URL, peer:String, nonce:Int) async throws {
                   guard Int(peer) != nil, file.isFileURL, online else { throw Failure("Открой диалог заново.") }
@@ -1394,6 +1448,79 @@ jobs:
               }
           }
           END_AURORA_FILE
+      - name: Prepare Glass.swift part 1
+        shell: bash
+        run: |
+          cat > Glass.swift <<'END_AURORA_FILE'
+          import SwiftUI
+
+          private struct AuroraSurface<S:Shape>:ViewModifier {
+              let shape:S
+              @Environment(\.accessibilityReduceTransparency) private var solid
+              @AppStorage("aurora.glass") private var glass = true
+              @ViewBuilder func body(content:Content) -> some View {
+                  if solid {
+                      content.background(Color(uiColor:.secondarySystemGroupedBackground),in:shape)
+                  } else {
+                      #if compiler(>=6.2)
+                      if #available(iOS 26.0,*), glass {
+                          content.glassEffect(.regular,in:shape)
+                      } else {
+                          content.background(.regularMaterial,in:shape)
+                      }
+                      #else
+                      content.background(.regularMaterial,in:shape)
+                      #endif
+                  }
+              }
+          }
+          extension View {
+              func polarSurface<S:Shape>(_ shape:S) -> some View {
+                  modifier(AuroraSurface(shape:shape))
+              }
+          }
+          struct PolarSettings:View {
+              @AppStorage("aurora.glass") var glass = true
+              @AppStorage("aurora.labels") var labels = true
+              @AppStorage("aurora.day") var daylight = false
+              @EnvironmentObject var prefs:Preferences
+              @Binding var flakes:Double
+              @Binding var palette:Int
+              var body:some View {
+                  Section("Интерфейс Aurora") {
+                      NorthSky().frame(height:116).overlay(alignment:.bottomLeading) {
+                          Text("Aurora").font(.title.bold()).foregroundStyle(.white).padding()
+                      }.clipShape(RoundedRectangle(cornerRadius:22))
+                      HStack {
+                          ForEach(0..<6,id:\.self) { i in
+                              Button { palette = i } label: {
+                                  Circle().fill(LinearGradient(colors:colors(i),startPoint:.topLeading,endPoint:.bottomTrailing))
+                                      .aspectRatio(1,contentMode:.fit).frame(maxWidth:38,maxHeight:38)
+                                      .overlay { if palette == i { Image(systemName:"checkmark").bold().foregroundStyle(.white).shadow(radius:2) } }
+                                      .frame(maxWidth:.infinity,minHeight:44)
+                              }.buttonStyle(.borderless).accessibilityLabel("Палитра "+String(i+1))
+                               .accessibilityAddTraits(palette == i ? .isSelected : [])
+                          }
+                      }
+                      Picker("Тема",selection:Binding<Int>(get:{ prefs.value.oled ? 2 : (daylight ? 1:0) },set:{ n in
+                          prefs.value.oled = n == 2
+                          daylight = n == 1
+                      })) {
+                          Text("Система").tag(0)
+                          Text("Светлая").tag(1)
+                          Text("Тёмная").tag(2)
+                      }.pickerStyle(.segmented)
+                      #if compiler(>=6.2)
+                      if #available(iOS 26.0,*) {
+                          Toggle("Liquid Glass",isOn:$glass)
+                      }
+                      #endif
+                      Toggle("Подписи вкладок",isOn:$labels)
+                      Toggle("Снег",isOn:Binding(get:{ flakes > 0 },set:{ flakes = $0 ? 32 : 0 }))
+                  }
+              }
+          }
+          END_AURORA_FILE
       - name: Prepare Hub.swift part 1
         shell: bash
         run: |
@@ -1421,17 +1548,23 @@ jobs:
                           Image(systemName:icon).font(.system(size:23,weight:.semibold)).foregroundStyle(.white)
                               .frame(width:48,height:48).background(color.gradient,in:RoundedRectangle(cornerRadius:15))
                           Text(title).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75).foregroundStyle(Color.primary)
-                      }.frame(maxWidth:.infinity,minHeight:96).background(color.opacity(0.08),in:RoundedRectangle(cornerRadius:19)).contentShape(Rectangle())
+                      }.frame(maxWidth:.infinity,minHeight:108).background(color.opacity(0.08),in:RoundedRectangle(cornerRadius:23)).contentShape(Rectangle())
                   }.buttonStyle(.plain)
               }
           }
 
           struct ServiceGrid:View {
               @EnvironmentObject private var client:Client
-              private let columns = Array(repeating:GridItem(.flexible(),spacing:6),count:3)
+              private let columns = [GridItem(.adaptive(minimum:91,maximum:146),spacing:9)]
               var body:some View {
                   VStack(alignment:.leading,spacing:12) {
-                      Text("В Aurora").font(.title2.bold())
+                      NorthSky().frame(height:125).overlay(alignment:.bottomLeading) {
+                          VStack(alignment:.leading,spacing:4) {
+                              Text("AURORA").font(.caption2.bold()).tracking(2)
+                              Text("Мои сервисы").font(.title2.bold())
+                          }.foregroundStyle(.white).padding(18)
+                      }.clipShape(RoundedRectangle(cornerRadius:24))
+                      Text("На iPhone").font(.headline)
                       LazyVGrid(columns:columns,spacing:8) {
                           AuroraTile("Моя музыка","music.note",.pink) { LibraryPlayer() }
                           AuroraTile("Клан","shield.fill",.indigo) { ClanScreen() }
@@ -1533,6 +1666,7 @@ jobs:
 
           struct Gallery:View {
               let route:MediaRoute
+              @State private var album = ""
               @EnvironmentObject private var client:Client
               @State private var rows:[Row] = []
               @State private var busy = false
@@ -1542,12 +1676,21 @@ jobs:
                   busy = true; error = ""
                   defer { busy = false }
                   do {
-                      let response = try await client.api(route.method,route.params) as? Row ?? [:]
-                      rows = route.items(response)
+                      album = ""
+                      do {
+                          let response = try await client.api(route.method,route.params) as? Row ?? [:]
+                          rows = route.items(response)
+                      } catch let denied as MethodDenied where route == .photos && denied.code == 1051 && !client.selected.isEmpty {
+                          album = "ВК ограничил доступ ко всем фото. Альбом фотографий профиля"
+                          let params = ["owner_id":client.selected,"album_id":"profile","rev":"1","count":"60","photo_sizes":"1"]
+                          let data = try await client.api("photos.get",params) as? Row ?? [:]
+                          rows = data.rows("items")
+                      }
                   } catch { self.error = error.localizedDescription }
               }
               var body:some View {
                   ScrollView {
+                      if !album.isEmpty { Text(album).font(.footnote).padding() }
                       if busy { ProgressView().padding() }
                       if !error.isEmpty { Text(error).padding(); Button("Повторить") { Task { await load() } } }
                       if rows.isEmpty && !busy && error.isEmpty { Text("Нет доступных материалов").padding() }
@@ -1645,6 +1788,11 @@ jobs:
                               let row = comments[i]
                               let author = row.str("from_id")
                               VStack(alignment:.leading,spacing:6) {
+          END_AURORA_FILE
+      - name: Prepare Hub.swift part 2
+        shell: bash
+        run: |
+          cat >> Hub.swift <<'END_AURORA_FILE'
                                   Text(people[author] ?? "ID "+author).font(.headline)
                                   Text(row.str("text").isEmpty ? "Без текста" : row.str("text")).textSelection(.enabled)
                               }
@@ -1660,11 +1808,6 @@ jobs:
                   .alert(client.preview ? "Добавить в демо?" : "Опубликовать комментарий ВК?",isPresented:$confirm) {
                       Button("Отмена",role:.cancel){}
                       Button("Отправить") { Task { await refresh(send:true) } }
-          END_AURORA_FILE
-      - name: Prepare Hub.swift part 2
-        shell: bash
-        run: |
-          cat >> Hub.swift <<'END_AURORA_FILE'
                   } message: { Text(draft) }
               }
           }
@@ -1755,7 +1898,7 @@ jobs:
           	<key>CFBundlePackageType</key>
           	<string>APPL</string>
           	<key>CFBundleShortVersionString</key>
-          	<string>0.8.3</string>
+          	<string>0.9.0</string>
           	<key>CFBundleSupportedPlatforms</key>
           	<array>
           		<string>iPhoneOS</string>
@@ -1774,7 +1917,7 @@ jobs:
           		</dict>
           	</array>
           	<key>CFBundleVersion</key>
-          	<string>15</string>
+          	<string>19</string>
           	<key>LSApplicationQueriesSchemes</key>
           	<array>
           		<string>vkauthorize-silent</string>
@@ -1950,6 +2093,85 @@ jobs:
                   return (values,Int(result.str("count")) ?? values.count)
               }
           }
+
+          enum AccessPlan {
+              static func sectionRight(_ page:String) -> String? {
+                  switch page {
+                  case "friends": return "friends"
+                  case "im": return "messages"
+                  case "groups": return "groups"
+                  default: return nil
+                  }
+              }
+              static let options = ["friends","groups","photos","wall","messages","docs","video"]
+              static func parse(_ raw:String?) -> Set<String> {
+                  Set((raw ?? "").split { $0 == "," || $0.isWhitespace }.map(String.init))
+              }
+              static func request(_ choices:Set<String>, keeping:String?) -> String {
+                  let saved = parse(keeping).filter { name in
+                      !name.isEmpty && name.count < 64 && name.allSatisfy { c in
+                          c.isASCII && (c.isLetter || c.isNumber || c == "_" || c == ".")
+                      }
+                  }
+                  let additions = choices.intersection(options)
+                  return saved.union(additions).sorted().joined(separator:" ")
+              }
+              static func warning(_ raw:String?, returned:String?) -> String {
+                  let expected = parse(raw).intersection(options)
+                  guard !expected.isEmpty else { return "Выбран базовый вход. Дополнительные права можно запросить в «Сервисах»." }
+                  guard returned != nil else { return "VK ID не сообщил список выданных прав. Проверь разделы в «Сервисах»." }
+                  let missing = expected.subtracting(parse(returned)).sorted()
+                  return missing.isEmpty ? "" : "VK ID не подтвердил права "+missing.joined(separator:", ")+". Проверь разрешения приложения в кабинете VK ID."
+              }
+              static func failure(_ code:String) -> String {
+                  switch code {
+                  case "invalid_scope": return "VK ID отклонил список прав (invalid_scope). Проверь доступ приложения и запроси одно разрешение."
+                  case "access_denied": return "Запрос отклонён (access_denied)."
+                  case "invalid_client": return "VK ID отклонил настройки приложения (invalid_client)."
+                  case "invalid_grant": return "Код входа недействителен или устарел (invalid_grant). Начни вход заново."
+                  default: return "VK ID не подтвердил вход."
+                  }
+              }
+          }
+
+          enum WallSources {
+              static func parse(_ raw:String) -> String? {
+                  var handle = raw.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+                  if handle.hasPrefix("vk.com/") || handle.hasPrefix("vk.ru/") { handle = "https://"+handle }
+                  if handle.hasPrefix("https://") {
+                      guard let url = NativeMedia.secure(handle),
+                            ["vk.ru","vk.com","m.vk.com","m.vk.ru"].contains(url.host ?? ""),
+                            url.path.split(separator:"/").count == 1 else { return nil }
+                      handle = String(url.path.dropFirst())
+                  }
+                  if handle.first == "@" { handle.removeFirst() }
+                  guard !handle.isEmpty, handle.count <= 64,
+                        handle.first != ".", !handle.contains(".."),
+                        handle.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == ".") }) else { return nil }
+                  if let n = Int(handle), n > 0 { return "id"+String(n) }
+                  return handle
+              }
+              static func posts(_ rows:[Row]) -> [Row] {
+                  var found = Set<String>()
+                  var output:[Row] = []
+                  for var row in rows {
+                      guard let owner = Int(row.str("owner_id")),owner != 0,
+                            let id = Int(row.str("id")),id > 0,
+                            found.insert(String(owner)+"_"+String(id)).inserted else { continue }
+                      row["source_id"] = owner
+                      row["post_id"] = id
+                      output.append(row)
+                  }
+                  return output.sorted { (Int($0.str("date")) ?? 0) > (Int($1.str("date")) ?? 0) }
+              }
+              static func explicitOwner(_ method:String, _ fields:[String:String], _ id:String) -> [String:String] {
+                  guard let n = Int(id), n > 0 else { return fields }
+                  var result = fields
+                  if ["friends.get","groups.get"].contains(method),result["user_id"] == nil { result["user_id"] = id }
+                  if method == "photos.getAll",result["owner_id"] == nil { result["owner_id"] = id }
+                  return result
+              }
+          }
           END_AURORA_FILE
       - name: Prepare North.swift part 1
         shell: bash
@@ -1969,6 +2191,15 @@ jobs:
                                   let y = CGFloat((i*i*13)%103)/103*h
                                   let d:CGFloat = i%5 == 0 ? 2.4:1.2
                                   context.fill(Path(ellipseIn:CGRect(x:x,y:y,width:d,height:d)),with:.color(.white.opacity(0.65)))
+                              }
+                              for k in 0..<18 {
+                                  let shift = CGFloat(k)*h*0.009
+                                  var ribbon = Path()
+                                  ribbon.move(to:CGPoint(x:0,y:h*0.12+shift))
+                                  ribbon.addCurve(to:CGPoint(x:w,y:h*0.06+shift),
+                                      control1:CGPoint(x:w*0.38,y:h*0.94-shift),
+                                      control2:CGPoint(x:w*0.52,y:-h*0.22+shift))
+                                  context.stroke(ribbon,with:.color(Color.mint.opacity(0.025+Double(k)*0.004)),lineWidth:3)
                               }
                               let moon = CGRect(x:w-82,y:16,width:43,height:43)
                               context.fill(Path(ellipseIn:moon.insetBy(dx:-10,dy:-10)),with:.color(.white.opacity(0.12)))
@@ -2008,6 +2239,7 @@ jobs:
               let people:[Row]
               let loading:Bool
               let problem:String
+              let restricted:Bool
               let retry:()->Void
               @EnvironmentObject private var client:Client
               @EnvironmentObject private var prefs:Preferences
@@ -2070,6 +2302,7 @@ jobs:
               private var notice:some View {
                   VStack(alignment:.leading,spacing:12) {
                       Label("Список ВК недоступен",systemImage:"lock.circle.fill").font(.headline)
+                      if restricted && !client.preview { SectionAccess(page:"friends") }
                       Text(problem).font(.subheadline).foregroundStyle(.secondary)
                       Button("Добавить по ID в избранное") { adding = true }.buttonStyle(.borderedProminent)
                       if !client.status.isEmpty { Text(client.status).font(.caption) }
@@ -2147,30 +2380,54 @@ jobs:
               }
           }
 
+          struct PermissionRows:View {
+              @Binding var choices:Set<String>
+              let approved:Set<String>
+              private let labels = ["friends":"Друзья","groups":"Группы","photos":"Фото","wall":"Стена","messages":"Сообщения","docs":"Документы и голосовые","video":"Видео"]
+              var body:some View {
+                  ForEach(AccessPlan.options,id:\.self) { key in
+                      Toggle(labels[key] ?? key,isOn:Binding(
+                          get:{ approved.contains(key) || choices.contains(key) },
+                          set:{ active in
+                              if active { choices.insert(key) } else { choices.remove(key) }
+                          }
+                      )).disabled(approved.contains(key))
+                  }
+              }
+          }
           struct CheckAccess:View {
               @EnvironmentObject private var client:Client
               @State private var checking = false
               @State private var result = ""
               @State private var copied = false
               @State private var confirm = false
+              @State private var choices:Set<String> = ["friends"]
+              private var request:String { client.additionalRequest(choices) }
               private var report:String {
-                  "Aurora 0.8.3 · iOS · VK API 5.199\nApp ID "+client.app+"\n"+client.accessSummary+"\n"+result
+                  "Aurora 0.9.0 · iOS · VK API 5.199\nApp ID "+client.app+"\n"+client.accessSummary+"\n"+result
               }
               private func test() async {
                   guard !checking,client.online,!client.preview else { return }
                   let session = client.generation
                   checking = true; copied = false; result = ""
                   defer { checking = false }
-                  for method in ["friends.get","newsfeed.get","messages.getConversations","groups.get","photos.getAll","video.get"] {
+                  for method in ["friends.get","newsfeed.get","messages.getConversations","groups.get","photos.getAll","video.get","wall.get","photos.get"] {
                       guard client.generation == session else { return }
                       var params = ["count":"1"]
                       if method == "friends.get" { params["fields"] = "photo_100,online" }
+                      if method == "wall.get" { params["domain"] = "id"+client.selected; params["filter"] = "owner"; params["extended"] = "1" }
+                      if method == "photos.get" { params["album_id"] = "profile"; params["owner_id"] = client.selected }
                       if method == "newsfeed.get" { params["filters"] = "post" }
                       if method == "groups.get" { params["extended"] = "1" }
                       if method != "friends.get" { try? await Task.sleep(nanoseconds:500_000_000) }
                       guard !Task.isCancelled, client.generation == session else { return }
                       do {
                           let value = try await client.api(method,params)
+          END_AURORA_FILE
+      - name: Prepare North.swift part 2
+        shell: bash
+        run: |
+          cat >> North.swift <<'END_AURORA_FILE'
                           guard client.generation == session else { return }
                           let valid = (value as? Row)?["items"] is [Any]
                           result += method + (valid ? " — доступ есть\n":" — неожиданный ответ\n")
@@ -2186,8 +2443,8 @@ jobs:
                       Divider()
                       Text("Доступ VK ID").font(.headline)
                       Text(client.accessSummary).font(.footnote).foregroundStyle(.secondary)
-                      Text("Проверка читает по одной записи из друзей, новостей, чатов, групп, фото и видео. В отчёт попадают только результаты и права.").font(.caption).foregroundStyle(.secondary)
-                      Button("Проверить 6 разделов") { Task { await test() } }
+                      Text("Проверка читает по одной записи из друзей, новостей, чатов, групп, фото, видео, стены и альбома профиля. В отчёт попадают только результаты и права.").font(.caption).foregroundStyle(.secondary)
+                      Button("Проверить 8 методов") { Task { await test() } }
                           .buttonStyle(.bordered).disabled(checking || client.busy)
                       if checking { ProgressView() }
                       if !result.isEmpty && !checking {
@@ -2197,20 +2454,20 @@ jobs:
                               copied = true
                           }.buttonStyle(.borderless)
                       }
-                      if !client.hasFriendsScope {
-          END_AURORA_FILE
-      - name: Prepare North.swift part 2
-        shell: bash
-        run: |
-          cat >> North.swift <<'END_AURORA_FILE'
-                          Button("Запросить friends через браузер") { confirm = true }
-                              .buttonStyle(.borderless).disabled(checking || client.busy)
-                          Text("После входа снова открой «Друзья». ВК может отказать даже при выданном праве.").font(.caption).foregroundStyle(.secondary)
+                      DisclosureGroup("Изменить разрешения") {
+                          VStack(alignment:.leading,spacing:12) {
+                              PermissionRows(choices:$choices,approved:client.approved)
+                              Text("Запрошенные права и доступ к методам ВК могут различаться. Право wall относится к стене, а не к персональной ленте.").font(.caption)
+                              Button("Запросить выбранные права") { confirm = true }
+                                  .buttonStyle(.borderedProminent)
+                                  .disabled(checking || client.busy || choices.subtracting(client.approved).isEmpty)
+                              if !client.status.isEmpty { Text(client.status).font(.footnote) }
+                          }.padding(.vertical,8)
                       }
-                  }.alert("Войти с правом friends?",isPresented:$confirm) {
+                  }.alert("Продолжить через VK ID?",isPresented:$confirm) {
                       Button("Отмена",role:.cancel) {}
-                      Button("Войти") { client.login("friends") }
-                  } message: { Text("При успехе сессия обновится. Остальные дополнительные разрешения могут потребовать нового входа. Выбери тот же аккаунт.") }
+                      Button("Войти") { client.login(request) }
+                  } message: { Text("Выбери тот же аккаунт. Запрашиваемые права — "+request) }
               }
           }
 
@@ -2302,6 +2559,32 @@ jobs:
                   if !client.preview && client.online && !client.selected.isEmpty {
                       Button { show = true } label: { Label("Открытые данные ВК",systemImage:"globe") }
                           .buttonStyle(.bordered).sheet(isPresented:$show) { PublicPanel(start:start) }
+                  }
+              }
+          }
+
+          struct SectionAccess:View {
+              @EnvironmentObject var client:Client
+              let page:String
+              private var right:String? { AccessPlan.sectionRight(page) }
+              private var path:String { page == "groups" ? "groups" : page }
+              var body:some View {
+                  VStack(alignment:.leading,spacing:10) {
+                      if let key = right {
+                          if client.approved.contains(key) {
+                              Text("VK ID подтвердил "+key+", но метод недоступен. Проверь доступ приложения у поддержки ВК.").font(.caption)
+                          } else {
+                              Button("Запросить право "+key+" в VK ID") {
+                                  client.login(client.additionalRequest([key]))
+                              }.buttonStyle(.borderedProminent).disabled(client.busy)
+                          }
+                      } else if page == "feed" {
+                          Text("Для новостей нужен доступ к newsfeed.get. Права на стену его не гарантируют.").font(.caption)
+                      }
+                      Button("Открыть раздел в приложении ВК") {
+                          client.launch("https://vk.ru/"+path)
+                      }.buttonStyle(.bordered)
+                      if !client.delivery.isEmpty { Text(client.delivery).font(.caption) }
                   }
               }
           }
@@ -2583,11 +2866,14 @@ jobs:
                   let keys = prefs.value.tabs.filter { destinations[$0] != nil && symbols[$0] != nil && seen.insert($0).inserted }
                   return keys.contains("services") ? keys : Array(keys.prefix(4))+["services"]
               }
+              @Namespace private var dockMotion
+              @AppStorage("aurora.labels") private var labels = true
+              @Environment(\.dynamicTypeSize) private var textSize
               private var topBar:some View {
                   HStack(spacing:12) {
                       Button { settings = true } label: {
                           Image(systemName:"snowflake").font(.title3.bold()).foregroundStyle(.white)
-                              .frame(width:40,height:40).background(LinearGradient(colors:colors(palette),startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:14))
+                              .frame(width:44,height:44).background(LinearGradient(colors:colors(palette),startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:16))
                       }.accessibilityLabel("Настройки Aurora")
                               Menu {
                                   ForEach(destinations.keys.sorted(),id:\.self) { key in
@@ -2609,35 +2895,50 @@ jobs:
                                       }
                                   }.foregroundStyle(Color.primary)
                               }
-                      Spacer()
+                      .padding(.horizontal,14).frame(minHeight:48).polarSurface(Capsule())
+                      Spacer(minLength:0)
                       Button { prefs.value.focus.toggle() } label: {
                           Image(systemName:prefs.value.focus ? "moon.fill":"moon").font(.title3)
-                              .frame(width:44,height:44).background(Color.accentColor.opacity(0.10),in:Circle())
-                      }.accessibilityLabel("Фокус")
-                  }.padding(.horizontal,16).padding(.vertical,8).background(.ultraThinMaterial)
+                              .frame(width:46,height:46).polarSurface(Circle())
+                      }.accessibilityLabel("Фокус").accessibilityValue(prefs.value.focus ? "Включён":"Выключен")
+                  }.padding(.horizontal,16).padding(.vertical,7)
+              }
+              private func tabButton(_ key:String) -> some View {
+                  let selected = page == key
+                  let title = destinations[key] ?? key
+                  return Button {
+                      if prefs.value.taps && !selected { UISelectionFeedbackGenerator().selectionChanged() }
+                      page = key
+                  } label: {
+                      VStack(spacing:3) {
+                          Image(systemName:symbols[key] ?? "circle")
+                              .symbolVariant(selected ? SymbolVariants.fill : SymbolVariants.none)
+                              .font(.system(size:21,weight:.medium))
+                          if labels && !textSize.isAccessibilitySize {
+                              Text(title).font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.68)
+                          }
+                      }.frame(maxWidth:.infinity,minHeight:52)
+                       .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                       .background {
+                           if selected {
+                               Capsule().fill(Color.accentColor.opacity(0.15))
+                                   .matchedGeometryEffect(id:"selection",in:dockMotion)
+                           }
+                       }.contentShape(Capsule())
+                  }.buttonStyle(.plain).accessibilityLabel(title)
+                   .accessibilityAddTraits(selected ? .isSelected : [])
               }
               private var dock:some View {
-                  HStack(spacing:2) {
-                      ForEach(bar,id:\.self) { key in
-                          Button {
-                              if prefs.value.taps { UISelectionFeedbackGenerator().selectionChanged() }
-                              page = key
-                          } label: {
-                              VStack(spacing:5) {
-                                  Image(systemName:symbols[key] ?? "circle").font(.system(size:19,weight:.medium))
-                                  Text(destinations[key] ?? "").font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
-                              }.frame(maxWidth:.infinity,minHeight:52)
-                               .background(page == key ? Color.accentColor.opacity(0.14):Color.clear,in:RoundedRectangle(cornerRadius:17))
-                          }.foregroundStyle(page == key ? Color.accentColor:Color.secondary)
-                      }
-                  }.padding(5).background(.regularMaterial,in:RoundedRectangle(cornerRadius:23))
-                   .overlay { RoundedRectangle(cornerRadius:23).stroke(Color.secondary.opacity(0.15)) }
-                   .padding(.horizontal,12).padding(.vertical,5)
+                  HStack(spacing:0) {
+                      ForEach(bar,id:\.self) { key in tabButton(key) }
+                  }.padding(5).polarSurface(Capsule())
+                   .shadow(color:.black.opacity(0.11),radius:12,y:5)
+                   .animation(reduce ? nil : .spring(response:0.34,dampingFraction:0.84),value:page)
+                   .frame(maxWidth:510).padding(.horizontal,12).padding(.vertical,5)
               }
               var body: some View {
                   NavigationStack {
                       VStack(spacing:0) {
-                          topBar
                           if client.preview { Text("Демо · вымышленные данные").font(.caption).foregroundStyle(.secondary) }
                           Group {
                               if client.online || page == "services" { SectionView(page:page).id(page) }
@@ -2645,11 +2946,15 @@ jobs:
                           }.frame(maxWidth:.infinity,maxHeight:.infinity).overlay {
                               if phase == .active && page != "services" && !reduce && flakes > 0 && !(economy && prefs.value.economy) { Snow(amount:flakes,speed:speed) }
                           }
-                          if prefs.value.bar { dock }
-                      }.toolbar(.hidden,for:.navigationBar)
+                      }.safeAreaInset(edge:.top,spacing:0) { topBar }
+                       .safeAreaInset(edge:.bottom,spacing:0) { if prefs.value.bar { dock } }
+                       .background(Color(uiColor:.systemGroupedBackground).ignoresSafeArea())
+                       .toolbar(.hidden,for:.navigationBar)
                   }.id(client.generation).tint(palette == 4 ? Color.blue : colors(palette)[1])
                    .sheet(isPresented:$settings) {
                        Card(flakes:$flakes,palette:$palette,speed:$speed,zoom:$zoom,hide:$hide)
+                           .environmentObject(prefs).environmentObject(client)
+                           .presentationDragIndicator(.visible)
                            .overlay { if hide && phase != .active { Curtain() } }
                    }
                    .environmentObject(client)
@@ -2671,22 +2976,8 @@ jobs:
           }
           struct Login: View {
               @EnvironmentObject var client:Client
-              @State private var extra = false
-              @State private var friends = false
-              @State private var chats = false
-              @State private var docs = false
-              @State private var photos = false
-              @State private var videos = false
-              private var scope:String {
-                  var list:[String] = []
-                  if friends { list.append("friends") }
-                  if extra { list += ["wall","groups"] }
-                  if chats { list.append("messages") }
-                  if chats && docs { list.append("docs") }
-                  if photos { list.append("photos") }
-                  if videos { list.append("video") }
-                  return list.joined(separator:" ")
-              }
+              @State private var choices:Set<String> = ["friends"]
+              private var scope:String { AccessPlan.request(choices,keeping:nil) }
               var body:some View {
                   ScrollView {
                       VStack(alignment:.leading,spacing:18) {
@@ -2697,27 +2988,27 @@ jobs:
                               }.foregroundStyle(.white).padding(18)
                           }.clipShape(RoundedRectangle(cornerRadius:25))
                           if (Int(client.app) ?? 0) > 0 {
-                              Text("Для первого входа оставь дополнительные разрешения выключенными.").font(.subheadline)
-                              DisclosureGroup("Дополнительные разрешения") {
-                                  Toggle("Друзья",isOn:$friends)
-                                  Toggle("Стена и группы",isOn:$extra)
-                                  Toggle("Чаты",isOn:$chats)
-                                  if chats { Toggle("Загрузка голосовых",isOn:$docs) }
-                                  Toggle("Фото",isOn:$photos)
-                                  Toggle("Видео",isOn:$videos)
-                                  Text("ВК может отклонить неподтверждённые разрешения.").font(.caption)
-                              }
-                              OfficialLoginControl(scope:scope)
+                              Text("Разрешения ВК").font(.headline)
+                              Text("Выбери только одобренные ВК разрешения. Пока заявка рассматривается, доступен вход в профиль.").font(.subheadline)
+                              HStack {
+                                  Button("Только профиль") { choices.removeAll() }
+                                  Spacer()
+                                  Button("Друзья и фото") { choices = ["friends","photos"] }
+                              }.buttonStyle(.bordered)
+                              Button("Добавить друзей и сообщения") { choices.formUnion(["friends","messages"]) }
+                              PermissionRows(choices:$choices,approved:[])
+                              Text(scope.isEmpty ? "Только базовый профиль" : "Запросим "+scope).font(.footnote).foregroundStyle(.secondary)
                               Button { client.login(scope) } label: {
-                                  Label("Запасной вход через браузер",systemImage:"person.crop.circle").frame(maxWidth:.infinity).padding(.vertical,6)
-                              }.buttonStyle(.bordered).disabled(client.busy)
+                                  Label(scope.isEmpty ? "Войти только в профиль":"Войти и запросить права",systemImage:"person.crop.circle").frame(maxWidth:.infinity).padding(.vertical,6)
+                              }.buttonStyle(.borderedProminent).disabled(client.busy)
+                              DisclosureGroup("Дополнительно · вход через SDK") { OfficialLoginControl(scope:scope) }
                               if client.busy { ProgressView() }
                           } else {
                               Text("Для входа нужна сборка с App ID из кабинета VK ID. Пока доступны настройки и переходы к сервисам.")
                           }
                           Button("Посмотреть демо без аккаунта") { client.startPreview() }.disabled(client.busy)
                           if !client.status.isEmpty { Text(client.status).foregroundStyle(.secondary) }
-                      }.padding(26)
+                      }.padding(20).background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:30)).padding(14)
                   }
               }
           }
@@ -2734,6 +3025,52 @@ jobs:
               @State private var manual = ""
               @State private var catalog = false
               @State private var lastRevision = 0
+              @State private var walls = false
+              @State private var restricted = false
+              @State private var input = ""
+              @State private var notice = ""
+              @State private var sources:[String] = []
+              private var sourceKey:String { "aurora.sources."+client.selected }
+              private func switchFeed(_ enabled:Bool) {
+                  guard !loading else { return }
+                  walls = enabled
+                  error = ""; rows = []; owners = [:]; query = ""; notice = ""
+                  Task { await load() }
+              }
+              private func updateSources(_ next:[String]) {
+                  sources = next
+                  if !client.selected.isEmpty { UserDefaults.standard.set(next,forKey:sourceKey) }
+                  input = ""
+                  switchFeed(true)
+              }
+              private var feedControls:some View {
+                  VStack(alignment:.leading,spacing:12) {
+                      Picker("Показывать",selection:Binding(get:{ walls },set:{ switchFeed($0) })) {
+                          Text("Новости ВК").tag(false)
+                          Text("Открытые стены").tag(true)
+                      }.pickerStyle(.segmented).disabled(loading)
+                      if walls {
+                          Text("Последние записи выбранных страниц по времени. Без выбранных страниц показана твоя стена.").font(.caption).foregroundStyle(.secondary)
+                          ForEach(sources,id:\.self) { source in
+                              HStack {
+                                  Text(source).lineLimit(1)
+                                  Spacer()
+                                  Button("Убрать") { updateSources(sources.filter { $0 != source }) }.buttonStyle(.borderless).disabled(loading)
+                              }
+                          }
+                          if sources.count < 6 {
+                              HStack {
+                                  TextField("vk.com/имя или id123",text:$input).autocorrectionDisabled().textInputAutocapitalization(.never)
+                                  let candidate = WallSources.parse(input)
+                                  Button("Добавить") {
+                                      if let candidate { updateSources(sources + [candidate]) }
+                                  }.buttonStyle(.bordered).disabled(loading || candidate == nil || sources.contains(candidate ?? ""))
+                              }
+                          }
+                          if !notice.isEmpty { Text(notice).font(.footnote).foregroundStyle(.secondary) }
+                      }
+                  }.padding(.vertical,6)
+              }
               private func show(_ item:Row) -> Bool {
                   let o = prefs.value
                   let text = item.str("text").lowercased()
@@ -2743,6 +3080,11 @@ jobs:
                       }
                       let trimmed = text.trimmingCharacters(in:.whitespacesAndNewlines)
                       guard auVisible(trimmed,o.words.lowercased(),o.keep.lowercased(),
+          END_AURORA_FILE
+      - name: Prepare Views.swift part 2
+        shell: bash
+        run: |
+          cat >> Views.swift <<'END_AURORA_FILE'
                           item.str("marked_as_ads") == "1",ads,o.focus,!item.rows("copy_history").isEmpty,
                           o.reposts,clip,o.clips) else { return false }
                   }
@@ -2760,11 +3102,14 @@ jobs:
               private func load() async {
                   guard client.online, page != "services" || (catalog && !client.preview), !loading else { return }
                   loading = true; defer { loading = false }
-                  error = ""
+                  error = ""; restricted = false
                   do {
                       let result:Any
                       switch page {
-                      case "feed": result = try await client.api("newsfeed.get",["filters":"post","count":"40"])
+                      case "feed":
+                          if !walls {
+                              result = try await client.api("newsfeed.get",["filters":"post","count":"40"])
+                          } else { result = try await wallData() }
                       case "im": result = try await client.api("messages.getConversations",["extended":"1","count":"50","fields":"photo_100"])
                       case "me": result = try await client.api("users.get",["fields":"photo_200,status,city"])
                       case "friends": result = try await client.api("friends.get",["fields":"photo_100,online","count":"200"])
@@ -2778,7 +3123,17 @@ jobs:
                       owners = people
                       rows = result as? [Row] ?? data.rows("items")
                       if page == "im" { lastRevision = client.chatRevision }
-                  } catch is CancellationError {} catch { self.error = error.localizedDescription }
+                  } catch is CancellationError {} catch {
+                      restricted = (error as? MethodDenied)?.code == 1051
+                      self.error = error.localizedDescription
+                  }
+              }
+              private func wallData() async throws -> Row {
+                  notice = "Открытые записи загружаются отдельно от персональных новостей."
+                  let pages = sources.isEmpty ? ["id"+client.selected] : sources
+                  let (data,missing) = try await client.publicWalls(pages)
+                  notice = missing.isEmpty ? "" : "ВК отклонил часть запросов — "+missing.joined(separator:", ")
+                  return data
               }
               private var services:some View {
                   Group {
@@ -2798,11 +3153,6 @@ jobs:
                           Button("Открыть") { if let id = Int(manual), id > 0 { client.launch("https://vk.ru/app"+String(id)) } }.disabled((Int(manual) ?? 0) <= 0)
                       }
                       if !client.delivery.isEmpty { Text(client.delivery).font(.footnote) }
-          END_AURORA_FILE
-      - name: Prepare Views.swift part 2
-        shell: bash
-        run: |
-          cat >> Views.swift <<'END_AURORA_FILE'
                       Text("Эти ссылки открываются только в совместимых приложениях.").font(.caption)
                       }
                   }
@@ -2810,7 +3160,7 @@ jobs:
               @ViewBuilder private func cell(_ item:Row) -> some View {
                   switch page {
                   case "me": PersonHeader(person:item,displayName:name(item))
-                  case "feed": Post(item:item,author:title(item)).id(item.str("source_id")+"_"+item.str("post_id"))
+                  case "feed": Post(item:item,author:title(item),readOnly:walls).id(item.str("source_id")+"_"+item.str("post_id"))
                   case "im":
                       let peer = item.obj("conversation").obj("peer").str("id")
                       NavigationLink { Chat(peer:peer,title:title(item)) } label: {
@@ -2846,12 +3196,16 @@ jobs:
               var body:some View {
                   Group {
                       if page == "friends" {
-                          PeoplePanel(people:rows,loading:loading,problem:error,retry:{ Task { await load() } })
+                          PeoplePanel(people:rows,loading:loading,problem:error,restricted:restricted,retry:{ Task { await load() } })
                       } else { ordinaryList }
                   }.refreshable { await load() }
                   .onAppear {
                       if page == "im" && lastRevision != client.chatRevision { Task { await load() } }
                   }.task(id:client.online) {
+                      if page == "feed" && !client.preview && !client.selected.isEmpty {
+                          sources = UserDefaults.standard.stringArray(forKey:sourceKey) ?? []
+
+                      }
                       await load()
                       #if targetEnvironment(simulator)
                       if client.preview && Home.checkPage == page && !Task.isCancelled {
@@ -2862,6 +3216,7 @@ jobs:
               }
               private var ordinaryList:some View {
                   List {
+                      if page == "feed" && client.online && !client.preview { feedControls }
                       if page == "services" {
                           services
                           if client.online && !client.preview {
@@ -2883,6 +3238,9 @@ jobs:
                               VStack(alignment:.leading,spacing:12) {
                                   Label("Раздел недоступен",systemImage:"exclamationmark.circle").font(.headline)
                                   Text(error).font(.subheadline).foregroundStyle(.secondary)
+                                  if restricted && ["feed","im","groups"].contains(page) && !client.preview {
+                                      SectionAccess(page:page)
+                                  }
                                   if page == "feed" { OpenDataButton(start:.wall) }
                                   if page == "groups" { OpenDataButton(start:.groups) }
                                   if ["feed","im","groups"].contains(page) && !client.preview { CheckAccess() }
@@ -2968,6 +3326,7 @@ jobs:
           struct Post:View {
               let item:Row
               let author:String
+              var readOnly = false
               @EnvironmentObject var client:Client
               @EnvironmentObject var prefs:Preferences
               @AppStorage("ask") var ask = true
@@ -2985,6 +3344,11 @@ jobs:
               @State private var error = ""
               private var liked:Bool { changed ?? (item.obj("likes").str("user_likes") == "1") }
               private var link:String {
+          END_AURORA_FILE
+      - name: Prepare Views.swift part 3
+        shell: bash
+        run: |
+          cat >> Views.swift <<'END_AURORA_FILE'
                   if client.preview { return "Демо №"+item.str("post_id")+" · "+String(item.str("text").prefix(55)).replacingOccurrences(of:"\n",with:" ") }
                   return "https://vk.ru/wall"+item.str("source_id")+"_"+item.str("post_id")
               }
@@ -3012,6 +3376,7 @@ jobs:
                       if !item.str("text").isEmpty { Text(item.str("text")).font(.system(size:17 * zoom)).textSelection(.enabled) }
                       if !item.rows("attachments").isEmpty { PostMedia(post:item) }
                       HStack {
+                          if !readOnly {
                           Button { if ask { confirm = true } else { react() } } label: { Image(systemName:liked ? "heart.fill":"heart") }.disabled(busy)
                           if !prefs.value.counts {
                               let before = item.obj("likes").str("user_likes") == "1"
@@ -3019,6 +3384,7 @@ jobs:
                               Text(String(auLikeCount(original,before,liked)))
                           }
                           Button { showingComments = true } label: { Image(systemName:"bubble.left") }.accessibilityLabel("Комментарии")
+                          } else { Text("Публичная запись").font(.caption).foregroundStyle(.secondary) }
                           Spacer()
                           Button {
                               saved = (bookmarks.contains(link) ? bookmarks.filter { $0 != link } : [link]+bookmarks).joined(separator:"\n")
@@ -3070,11 +3436,6 @@ jobs:
                   if Task.isCancelled { return }
                   refreshing = true
                   lastSeen = Date()
-          END_AURORA_FILE
-      - name: Prepare Views.swift part 3
-        shell: bash
-        run: |
-          cat >> Views.swift <<'END_AURORA_FILE'
                   let id = UUID()
                   revision = id
                   defer { if id == revision { refreshing = false } }
@@ -3327,6 +3688,7 @@ jobs:
               sources:
                 - path: Aurora.swift
                 - path: Views.swift
+                - path: Glass.swift
                 - path: Client.swift
                 - path: Extras.swift
                 - path: Media.swift
@@ -3374,16 +3736,28 @@ jobs:
           print(d['udid'])
           PY
           )
+          echo "Preparing iOS Simulator" > simulator-progress.txt
           app="$tmp/Aurora.app"
           bash compile.sh iphonesimulator "$app"
           codesign --force --deep --sign - "$app"
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$app"
           bundle=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
+          timed_simctl() {
+            python3 - "$device" "$@" <<'LIMIT'
+          import subprocess,sys
+          try:
+              sys.exit(subprocess.run(["xcrun","simctl"]+sys.argv[2:],timeout=75).returncode)
+          except subprocess.TimeoutExpired:
+              print("Timeout in simctl "+sys.argv[2],file=sys.stderr)
+              sys.exit(124)
+          LIMIT
+          }
           : > checks.txt
           failed=0
           for page in feed im services friends groups me; do
-            data=$(xcrun simctl get_app_container "$device" "$bundle" data)
+            echo "Preparing $page" >> simulator-progress.txt
+            data=$(timed_simctl get_app_container "$device" "$bundle" data)
             marker="$data/Documents/checked-$page"
             mkdir -p "$data/Documents"
             rm -f "$marker"
@@ -3396,7 +3770,7 @@ jobs:
           WAV
             fi
             outcome="TIMEOUT $page"
-            if xcrun simctl launch --terminate-running-process "$device" "$bundle" "--check-$page"; then
+            if timed_simctl launch --terminate-running-process "$device" "$bundle" "--check-$page"; then
               for attempt in {1..90}; do
                 if [[ -s "$marker" ]]; then outcome=$(cat "$marker"); break; fi
                 sleep 1
@@ -3405,7 +3779,7 @@ jobs:
               outcome="LAUNCH FAILED $page"
             fi
             sleep 2
-            if ! xcrun simctl io "$device" screenshot "screen-$page.png"; then
+            if ! timed_simctl io "$device" screenshot "screen-$page.png"; then
               echo "::error::Screenshot failed $page"
               failed=1
             fi
@@ -3427,24 +3801,25 @@ jobs:
           python3 - <<'END_HASH'
           from pathlib import Path
           from hashlib import sha256
-          assert sha256(Path('Aurora.swift').read_bytes()).hexdigest() == '5d66bc177f67149c332e949f874a19a4114ecb95974f0831cb94dd525a969028', 'Aurora.swift'
-          assert sha256(Path('Client.swift').read_bytes()).hexdigest() == 'f1f9dedb5abef09765978e70d22601034ba0bdaf32454e770b29ba810028d776', 'Client.swift'
+          assert sha256(Path('Aurora.swift').read_bytes()).hexdigest() == 'e8b177bed84f336c0c54f35fd4f2d341460535a04b9653138f1f940138ece97e', 'Aurora.swift'
+          assert sha256(Path('Client.swift').read_bytes()).hexdigest() == '8a51d296cbb3870023f23bc83c5d5a9c2b2df85adf65d1759bf9fabed20b2d3b', 'Client.swift'
           assert sha256(Path('Extras.swift').read_bytes()).hexdigest() == '62b458e6139585113caba8694ebc83476c1b35be267fbe3f767d6cb9fe6bac45', 'Extras.swift'
-          assert sha256(Path('Hub.swift').read_bytes()).hexdigest() == 'be2f196b3de0e352e8f64ab48221e62ed5fa05c4d90828ae42c0da60ea81e178', 'Hub.swift'
-          assert sha256(Path('Info.plist').read_bytes()).hexdigest() == '3b97145a94a3e6c8d7be9e0893e4adfc16d25c0e0c5ed20eff0b1643ed614421', 'Info.plist'
-          assert sha256(Path('Media.swift').read_bytes()).hexdigest() == '3a4b8620499a2864ef2386ffba7c5d48b755c076b774e17791714cb38aa1b264', 'Media.swift'
-          assert sha256(Path('North.swift').read_bytes()).hexdigest() == '4cbd8d6eec2c59fcba4df4105e656205f95a8a7d93db08d81808704c809954c4', 'North.swift'
+          assert sha256(Path('Glass.swift').read_bytes()).hexdigest() == '83aa35c856793f4da43501aa85ee0ea779378bc503735f832822dead1e1c798c', 'Glass.swift'
+          assert sha256(Path('Hub.swift').read_bytes()).hexdigest() == 'c1977cb782299a5c4e593f5e5111d4d0b6e436ff5cee4654c2c95eff52426d3f', 'Hub.swift'
+          assert sha256(Path('Info.plist').read_bytes()).hexdigest() == 'ef2cf33c1539d57779b88e859e4045588a200ba0fb78a827731ada1574c2520d', 'Info.plist'
+          assert sha256(Path('Media.swift').read_bytes()).hexdigest() == '37e5aad3a53c3465333052461dd8e1b010731d5ae3395306dbeac4101f3d77db', 'Media.swift'
+          assert sha256(Path('North.swift').read_bytes()).hexdigest() == '51ac11a04032af3baa4222d3125b590e8be67fe6c836ddbb8850f9ffea7c0cdc', 'North.swift'
           assert sha256(Path('OfficialLogin.swift').read_bytes()).hexdigest() == 'cc7ad6bb1073e3c568f50b6044a65627d7a41bf00a6345e297a261fe58faf134', 'OfficialLogin.swift'
           assert sha256(Path('Rules.h').read_bytes()).hexdigest() == '9b385a67f5ef3d6478f3d4f47b17e863d15452c60567d66e3339cec575ad9d4b', 'Rules.h'
           assert sha256(Path('TestRules.c').read_bytes()).hexdigest() == 'ca0f73dbeaee4cc24a09d4577b8151c407fcfc5aff52fdb980ef6c35f35640e0', 'TestRules.c'
-          assert sha256(Path('Views.swift').read_bytes()).hexdigest() == 'efade0daf763dc9cde354c69349a1739cee7a2735f39b1a133c09cf0e2252a2a', 'Views.swift'
+          assert sha256(Path('Views.swift').read_bytes()).hexdigest() == 'd9e1fad7855c1ce003f0724040084a12f5eccc5004381b983e564e9ed80e2711', 'Views.swift'
           assert sha256(Path('build.sh').read_bytes()).hexdigest() == 'd8c93ae79f36ef30b2e50720b477045530a03599c2cd894d58102d981b1a62f9', 'build.sh'
           assert sha256(Path('check_links.py').read_bytes()).hexdigest() == '51b0bbc1763e061d8320122321b8d3de1f85428af00b801adbe7055bf261a453', 'check_links.py'
           assert sha256(Path('compile.sh').read_bytes()).hexdigest() == '147e0b52b954b5a3708f458dc0fcb672ca529fa59260c868d1025589c9ccbb48', 'compile.sh'
           assert sha256(Path('diagnostics.py').read_bytes()).hexdigest() == '4853d322e25543209a11fed184b8b9d0b357cbca7f4a58cf8181468be86f3017', 'diagnostics.py'
           assert sha256(Path('icons.py').read_bytes()).hexdigest() == 'c87bdd84f3de832b92a0b7f099735283360979bbb9f66c6671a2fddc74025f78', 'icons.py'
-          assert sha256(Path('project.yml').read_bytes()).hexdigest() == 'b70ffcb78c47789888e880042e0e9b9ad4f628eba914cc6baec87f4dffe0a92d', 'project.yml'
-          assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == '4653cd5ab4401150041f845681fc024ee43e71cb75632afed5ac2ef4c2f38a02', 'simulator.sh'
+          assert sha256(Path('project.yml').read_bytes()).hexdigest() == '3958b88250e75953a35fda572ff41ee954d54201953374e12bebb56a8ba754bc', 'project.yml'
+          assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == '4d9afe59686691403437e61b0065ff653002f24cb4534abbfd43e3e0562b1d2b', 'simulator.sh'
           print('Verified all source files')
           END_HASH
       - name: Build
@@ -3460,7 +3835,7 @@ jobs:
           import plistlib
           with ZipFile('Aurora-unsigned.ipa') as f:
               config = plistlib.loads(f.read('Payload/Aurora.app/Info.plist'))
-              assert config['CFBundleShortVersionString']=='0.8.3'
+              assert config['CFBundleShortVersionString']=='0.9.0'
               assert 'vkauthorize-silent' in config['LSApplicationQueriesSchemes']
               assert config['VKAppID'] == '55007529'
               assert 'vk55007529' in config['CFBundleURLTypes'][0]['CFBundleURLSchemes']
@@ -3473,7 +3848,7 @@ jobs:
           path: Aurora-unsigned.ipa
           if-no-files-found: error
       - name: Launch native demo on iOS Simulator
-        timeout-minutes: 26
+        timeout-minutes: 42
         run: bash simulator.sh
       - uses: actions/upload-artifact@v4
         if: always()
@@ -3482,6 +3857,7 @@ jobs:
           path: |
             screen-*.png
             checks.txt
+            simulator-progress.txt
           if-no-files-found: warn
       - name: Check Apple app associations
         if: always()
