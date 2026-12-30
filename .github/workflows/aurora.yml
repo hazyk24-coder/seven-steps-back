@@ -1,0 +1,2027 @@
+name: Aurora Native
+'on':
+  push:
+  workflow_dispatch:
+    inputs:
+      vk_app_id:
+        description: 'Публичный числовой App ID VK ID. Для демо оставьте пустым'
+        required: false
+        type: string
+      bundle_id:
+        description: 'Bundle ID вашего профиля iOS'
+        required: false
+        type: string
+        default: local.aurora.social
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Prepare Aurora.swift part 1
+        shell: bash
+        run: |
+          cat > Aurora.swift <<'END_AURORA_FILE'
+          import UserNotifications
+          import SwiftUI
+
+          import AVFoundation
+          import Combine
+          import LocalAuthentication
+          import PhotosUI
+
+          @main
+          struct Aurora: App {
+              var body: some Scene { WindowGroup { Door() } }
+          }
+
+          struct Snow: View {
+              let amount: Double
+              let speed: Double
+              var body: some View {
+                  TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
+                      Canvas { ctx, size in
+                          let t = tick.date.timeIntervalSinceReferenceDate
+                          for i in 0..<Int(amount) {
+                              let k = Double(i)
+                              let r = 1.4 + Double(i % 4)
+                              let x = (k * 0.618).truncatingRemainder(dividingBy: 1) * size.width + 12 * sin(t + k)
+                              let y = (t * speed * (19 + r * 9) + k * 113).truncatingRemainder(dividingBy: size.height + 8) - 4
+                              let dot = Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r))
+                              ctx.fill(dot, with: .color(.white.opacity(0.78)))
+                              ctx.stroke(dot, with: .color(.cyan.opacity(0.4)), lineWidth: 0.6)
+                          }
+                      }
+                  }.allowsHitTesting(false).accessibilityHidden(true)
+              }
+          }
+
+          struct Door: View {
+              @StateObject private var prefs = Preferences()
+              @State private var unlocked = false
+              @State private var busy = false
+              @State private var epoch = 0
+              @Environment(\.scenePhase) var phase
+              var body: some View {
+                  Group {
+                      if prefs.value.lock && !unlocked {
+                          VStack(spacing:24) {
+                              Image(systemName:"lock.shield").font(.largeTitle)
+                              Button("Открыть Aurora") {
+                                  busy = true
+                                  let generation = epoch
+                                  LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason:"Открыть Aurora") { ok, _ in
+                                      DispatchQueue.main.async {
+                                          if generation == epoch { unlocked = ok; busy = false }
+                                      }
+                                  }
+                              }.buttonStyle(.borderedProminent).disabled(busy)
+                          }
+                      } else {
+                          Home().environmentObject(prefs)
+                      }
+                  }.onChange(of: phase) { value in
+                      if value == .background { epoch += 1; unlocked = false; busy = false }
+                  }.preferredColorScheme(prefs.value.oled ? .dark : nil)
+              }
+          }
+          struct Card: View {
+              @EnvironmentObject var client: Client
+              @AppStorage("ask") var ask = true
+              @AppStorage("ads") var ads = false
+              @AppStorage("links") var realLinks = ""
+              @AppStorage("demoLinks") var demoLinks = ""
+              private var links:String {
+                  get { client.preview ? demoLinks : realLinks }
+                  nonmutating set { if client.preview { demoLinks = newValue } else { realLinks = newValue } }
+              }
+              @State private var searchLinks = ""
+              @State private var iconNotice = ""
+              @AppStorage("fans") var fans = ""
+              @AppStorage("badge") var badge = false
+              private var bookmarks: [String] { links.split(separator: "\n").map(String.init) }
+              private var tools: some View {
+                  Group {
+                      Section("Лента") {
+                          Toggle("Подтверждать лайки", isOn: $ask)
+                          Toggle("Скрывать рекламные блоки", isOn: $ads)
+                          Text("Фильтр действует на помеченные рекламные записи в ленте.").font(.caption)
+                      }
+                      Section("Иконка на экране Дом") {
+                          ForEach(["Полюс","Закат","Лес"], id: \.self) { title in
+                              Button(title) {
+                                  let icon: String? = title == "Полюс" ? nil : (title == "Лес" ? "Pine" : "Sun")
+                                  UIApplication.shared.setAlternateIconName(icon) { err in
+                                      DispatchQueue.main.async { iconNotice = err?.localizedDescription ?? "Выбрано · " + title }
+                                  }
+                              }
+                          }
+                          if !iconNotice.isEmpty { Text(iconNotice).font(.caption) }
+                      }
+                      Section("Закладки на устройстве") {
+                          if bookmarks.isEmpty { Text("Добавляй записи кнопкой закладки в ленте.") }
+                          if !client.delivery.isEmpty { Text(client.delivery) }
+                          if !bookmarks.isEmpty { TextField("Поиск по адресу", text:$searchLinks) }
+                          ForEach(bookmarks.filter { searchLinks.isEmpty || $0.localizedCaseInsensitiveContains(searchLinks) }, id: \.self) { link in
+                              Button(link) {
+                                  if !client.preview { client.launch(link) }
+                              }.foregroundStyle(client.preview ? Color.primary : Color.accentColor).swipeActions {
+                                  Button("Удалить", role: .destructive) { links = bookmarks.filter { $0 != link }.joined(separator: "\n") }
+                              }
+                          }
+                      }
+                      Section("Макет профиля · только здесь") {
+                          Toggle("Синяя галочка на макете", isOn: $badge)
+                          TextField("Число подписчиков", text: $fans).keyboardType(.numberPad)
+                          HStack {
+                              Text(nickname.isEmpty ? "Мой профиль" : nickname).bold()
+                              if badge { Image(systemName:"checkmark.seal.fill").foregroundStyle(.blue) }
+                              Spacer()
+                              Text((fans.isEmpty ? "0" : fans) + " подписчиков").font(.caption)
+                          }
+                      }
+                  }
+              }
+              @Binding var flakes: Double
+              @Binding var palette: Int
+              @Binding var speed: Double
+              @Binding var zoom: Double
+              @Binding var hide: Bool
+              @AppStorage("status") var status = ""
+              @State private var share: Export?
+              @State private var square = false
+              private var cover: some View {
+                  Cover(photo: image, name: nickname, status: status, palette: palette, square: square)
+              }
+              @MainActor private func render() {
+                  let renderer = ImageRenderer(content: cover.frame(width: 360, height: square ? 360 : 180))
+                  renderer.scale = 3
+                  if let result = renderer.uiImage { share = Export(image: result) }
+                  else { error = true }
+              }
+              @AppStorage("nickname") var nickname = ""
+              @Environment(\.dismiss) var dismiss
+              @State private var item: PhotosPickerItem?
+              @State private var image: UIImage?
+              @State private var error = false
+              private var file: URL { URL.documentsDirectory.appendingPathComponent("cover.jpg") }
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("Aurora 6") {
+                              NavigationLink("Аккаунты VK ID") { Accounts() }
+                              NavigationLink("Музыка с iPhone") { LibraryPlayer() }
+                              NavigationLink("Клан, уровни и монеты") { ClanScreen() }
+                              NavigationLink("Напомнить ответить") { ReplyReminder() }
+                              NavigationLink("Диктофон · аудиофайл") { VoiceNote() }
+                              NavigationLink("Лента, навигация и Face ID") { Lab() }
+                              NavigationLink("Заметки и поиск") { Notebook() }
+                          }
+                          tools
+                          Section {
+                              cover.aspectRatio(square ? 1 : 2, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 18))
+                              TextField("Имя на карточке",text: $nickname)
+                              TextField("Статус или тег клана", text: $status)
+                              Picker("Формат", selection: $square) {
+                                  Text("Баннер").tag(false)
+                                  Text("Аватар").tag(true)
+                              }.pickerStyle(.segmented)
+                              Button { render() } label: { Label("Поделиться картинкой", systemImage: "square.and.arrow.up") }
+                              PhotosPicker(selection: $item, matching: .images) { Label("Выбрать баннер",systemImage: "photo") }
+                              if image != nil {
+                                  Button("Удалить баннер",role: .destructive) {
+                                      do { try FileManager.default.removeItem(at: file); image = nil; item = nil }
+                                      catch { self.error = true }
+                                  }
+                              }
+                          } footer: { Text("Карточка видна только здесь. Она общая для всех аккаунтов на этом устройстве.") }
+                          Section("Зимняя тема") {
+                              Picker("Палитра", selection: $palette) {
+                                  ForEach(names.indices, id: \.self) { i in Text(names[i]).tag(i) }
+                              }
+                              Text("Скорость снега · \(Int(speed * 100))%")
+                              Slider(value: $speed, in: 0.25...2, step: 0.25)
+                              Text("Снежинки · \(Int(flakes))")
+                              Slider(value: $flakes,in: 0...120,step: 1)
+                              Text("При уменьшении движения в iOS снег отключён.").font(.caption)
+                          }
+                          Section("Переписка") {
+                              NavigationLink("Быстрые ответы и черновик") { Replies() }
+                              Toggle("Скрывать при сворачивании", isOn: $hide)
+                              Text("Размер текста ленты · \(Int((zoom * 100).rounded()))%")
+                              Slider(value: $zoom, in: 0.85...1.25, step: 0.05)
+                              Button("Сбросить оформление") {
+                                  flakes = 42
+                                  palette = 0
+                                  speed = 1
+                                  zoom = 1
+                              }
+                          }
+                          Text("Неофициальный клиент. Доступ к функциям зависит от разрешений VK ID.").font(.footnote)
+                      }.navigationTitle("Aurora")
+                       .toolbar { Button("Готово") { dismiss() } }
+                       .sheet(item: $share) { SharePanel(image: $0.image) }
+                       .onAppear { image = UIImage(contentsOfFile: file.path) }
+                       .task(id: item) {
+                           guard let item else { return }
+                           do {
+                               guard let data = try await item.loadTransferable(type: Data.self),
+                                     let source = UIImage(data: data),
+                                     let thumb = await source.byPreparingThumbnail(ofSize: CGSize(width: 1440,height: 1440)),
+                                     let jpg = thumb.jpegData(compressionQuality: 0.85)
+                               else { self.error = true; return }
+                               try Task.checkCancellation()
+                               try jpg.write(to: file, options: [.atomic,.completeFileProtection])
+                               image = thumb
+                           } catch { if !Task.isCancelled { self.error = true } }
+                       }.alert("Не удалось изменить баннер",isPresented: $error) { Button("ОК") {} }
+                  }
+              }
+          }
+
+          private let names = ["Полярная ночь", "Сирень", "Мандарины", "Хвоя", "Графит", "Северное сияние"]
+          func colors(_ i: Int) -> [Color] {
+              switch i {
+              case 1: return [.indigo, .purple, .pink]
+              case 2: return [.red, .orange]
+              case 3: return [.black, .green, .teal]
+              case 4: return [.black, .gray]
+              case 5: return [.indigo, .teal, .mint]
+              default: return [.indigo, .blue, .cyan]
+              }
+          }
+
+          struct Curtain: View {
+              var body: some View {
+                  Color.indigo.ignoresSafeArea().overlay {
+                      Label("Aurora", systemImage: "snowflake").font(.largeTitle.bold()).foregroundStyle(.white)
+                  }
+              }
+          }
+
+          struct Export: Identifiable {
+              let id = UUID()
+              let image: UIImage
+          }
+          struct SharePanel: UIViewControllerRepresentable {
+              let image: UIImage
+              func makeUIViewController(context: Context) -> UIActivityViewController {
+                  UIActivityViewController(activityItems: [image], applicationActivities: nil)
+              }
+              func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+          }
+
+          struct Cover: View {
+              let photo: UIImage?
+              let name: String
+              let status: String
+              let palette: Int
+              let square: Bool
+              var body: some View {
+                  GeometryReader { geo in
+                      ZStack(alignment: square ? .center : .bottomLeading) {
+                          LinearGradient(colors: colors(palette), startPoint: .topLeading, endPoint: .bottomTrailing)
+                          if let photo {
+                              Image(uiImage: photo).resizable().scaledToFill()
+                                  .frame(width: geo.size.width, height: geo.size.height).clipped()
+                          }
+                          LinearGradient(colors: [.clear, .black.opacity(square ? 0.55 : 0.16), .black.opacity(0.82)], startPoint: .top, endPoint: .bottom)
+                          ForEach(0..<24, id: \.self) { i in
+                              Circle().fill(.white.opacity(0.54)).frame(width: CGFloat(2 + i % 4), height: CGFloat(2 + i % 4))
+                                  .position(x: geo.size.width * CGFloat(i * 37 % 97) / 97,
+                                            y: geo.size.height * CGFloat(i * 23 % 79) / 100)
+                          }
+                          VStack(alignment: square ? .center : .leading, spacing: 5) {
+                              Image(systemName: "snowflake").font(.title2)
+                              Text(name.isEmpty ? "С Новым годом!" : name).font(.title.bold())
+                              if !status.isEmpty { Text(status).font(.headline) }
+                          }.lineLimit(1).minimumScaleFactor(0.45).foregroundStyle(.white)
+                              .padding(square ? geo.size.width * 0.17 : 16)
+                      }.frame(width: geo.size.width, height: geo.size.height).clipped()
+                  }
+              }
+          }
+
+          struct Replies: View {
+              @AppStorage("draft") var draft = ""
+              @AppStorage("info") var info = "Расскажи о себе ✨"
+              @AppStorage("clan") var clan = "Играем сегодня? ❄️"
+              @AppStorage("busy") var busy = "Сейчас занят, отвечу позже"
+              @State private var copied = ""
+              private func row(_ title: String, _ value: Binding<String>) -> some View {
+                  Section(title) {
+          END_AURORA_FILE
+      - name: Prepare Aurora.swift part 2
+        shell: bash
+        run: |
+          cat >> Aurora.swift <<'END_AURORA_FILE'
+                      TextField("Введи текст", text: value, axis: .vertical).lineLimit(1...8)
+                      Text("\(value.wrappedValue.count) символов").font(.caption)
+                      Button("Скопировать") {
+                          UIPasteboard.general.setItems([["public.utf8-plain-text": value.wrappedValue]],
+                              options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+                          copied = title
+                      }.disabled(value.wrappedValue.isEmpty)
+                  }
+              }
+              var body: some View {
+                  Form {
+                      Text("Тексты общие для всех аккаунтов Aurora на устройстве. После копирования вставь ответ в чат вручную. Буфер действует две минуты.")
+                      row("Черновик", $draft)
+                      row("/info", $info)
+                      row("/clan", $clan)
+                      row("Занят", $busy)
+                      Button("Очистить тексты", role: .destructive) {
+                          draft = ""
+                          info = ""
+                          clan = ""
+                          busy = ""
+                      }
+                  }.navigationTitle("Ответы").navigationBarTitleDisplayMode(.inline)
+                   .safeAreaInset(edge: .bottom) {
+                       if !copied.isEmpty {
+                           Text("Скопировано · " + copied).padding().background(.regularMaterial, in: Capsule())
+                               .task(id: copied) {
+                                   do { try await Task.sleep(nanoseconds: 1_500_000_000); copied = "" } catch {}
+                               }
+                       }
+                   }
+              }
+          }
+
+          struct Options: Codable, Equatable {
+              var focus = false, stories = false, clips = false, recs = false, counts = false
+              var compact = false, square = false, reposts = false, pause = false, guardMore = false
+              var words = "", keep = "", start = "feed"
+              var tabs = ["feed","im","friends","services","me"]
+              var bar = true, economy = true, oled = false, taps = true
+              var lock = false
+              var arguments: [String: Any] {
+                  ["focus":focus,"stories":stories,"clips":clips,"recs":recs,"counts":counts,
+                   "compact":compact,"square":square,"reposts":reposts,"pause":pause,
+                   "guardMore":guardMore,"words":words,"keep":keep]
+              }
+          }
+          final class Preferences: ObservableObject {
+              @Published var value: Options {
+                  didSet {
+                      if let data = try? JSONEncoder().encode(value) {
+                          UserDefaults.standard.set(data, forKey:"aurora3")
+                      }
+                  }
+              }
+              init() {
+                  let data = UserDefaults.standard.data(forKey:"aurora3") ?? Data()
+                  value = (try? JSONDecoder().decode(Options.self, from: data)) ?? Options()
+                  if !value.tabs.contains("services") { value.tabs = Options().tabs }
+                  if destinations[value.start] == nil { value.start = "feed" }
+              }
+          }
+          struct Lab: View {
+              @EnvironmentObject var prefs: Preferences
+              @State private var problem = false
+              var body: some View {
+                  Form {
+                      Section("Фокус") {
+                          Toggle("Фокус · только оригинальные записи с текстом", isOn: $prefs.value.focus)
+                          Toggle("Скрыть клипы в ленте", isOn: $prefs.value.clips)
+                          Toggle("Скрыть репосты", isOn: $prefs.value.reposts)
+                          Toggle("Скрыть число лайков", isOn: $prefs.value.counts)
+                          Toggle("Подтверждать отправку сообщений", isOn: $prefs.value.guardMore)
+                      }
+                      Section("Слова и фразы через запятую") {
+                          TextField("Скрывать · например, спойлер", text: $prefs.value.words, axis: .vertical)
+                          TextField("Исключения · например, кино", text: $prefs.value.keep, axis: .vertical)
+                          Text("Исключения важнее стоп-слов и фильтра репостов. Проверяется текст записи.").font(.caption)
+                      }
+                      Section("Навигация") {
+                          Picker("При запуске", selection: $prefs.value.start) {
+                              ForEach(destinations.keys.sorted(), id: \.self) { key in Text(destinations[key] ?? key).tag(key) }
+                          }
+                          Toggle("Нижняя панель", isOn: $prefs.value.bar)
+                          Toggle("Виброотклик панели", isOn: $prefs.value.taps)
+                          Picker("Кнопки", selection: $prefs.value.tabs) {
+                              Text("Общение").tag(["feed","im","friends","services","me"])
+                              Text("Люди").tag(["friends","groups","im","services","me"])
+                              Text("Минимум").tag(["im","feed","services"])
+                          }
+                      }
+                      Section("Экран") {
+                          Toggle("Чёрное оформление Aurora", isOn: $prefs.value.oled)
+                          Toggle("Компактная лента", isOn: $prefs.value.compact)
+                          Toggle("Скруглённые квадраты аватарок", isOn: $prefs.value.square)
+                          Toggle("Отключать снег при энергосбережении", isOn: $prefs.value.economy)
+                      }
+                      Section("Доступ к Aurora") {
+                          Toggle("Face ID или код iPhone", isOn: Binding(get: { prefs.value.lock }, set: { enabled in
+                              let context = LAContext()
+                              if enabled && !context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) {
+                                  problem = true
+                              } else { prefs.value.lock = enabled }
+                          }))
+                          Text("Проверка при запуске и после ухода в фон. Это блокировка интерфейса.").font(.caption)
+                      }
+                  }.navigationTitle("Лента и управление").navigationBarTitleDisplayMode(.inline)
+                   .alert("Сначала настрой код iPhone", isPresented: $problem) { Button("OK") {} }
+              }
+          }
+          struct Notebook: View {
+              @AppStorage("memoData") private var data = Data()
+              @State private var text = ""
+              @State private var query = ""
+              private var entries: [String] { (try? JSONDecoder().decode([String].self, from:data)) ?? [] }
+              private func save(_ items: [String]) { if let result = try? JSONEncoder().encode(items) { data = result } }
+              var body: some View {
+                  List {
+                      Section("Личные заметки на этом iPhone") {
+                          TextField("Имя, идея или ссылка", text:$text, axis:.vertical).lineLimit(1...7)
+                          Button("Добавить") {
+                              let clean = text.trimmingCharacters(in:.whitespacesAndNewlines)
+                              save([clean] + entries.filter { $0 != clean })
+                              text = ""
+                              query = ""
+                          }.disabled(text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                          Text("Общие для всех аккаунтов. Удаление свайпом влево.").font(.caption)
+                      }
+                      ForEach(entries.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) { entry in
+                          Text(entry).textSelection(.enabled).swipeActions {
+                              Button("Удалить", role:.destructive) { save(entries.filter { $0 != entry }) }
+                          }.contextMenu {
+                              Button("Закрепить сверху") { save([entry] + entries.filter { $0 != entry }) }
+                              ShareLink(item: entry)
+                          }
+                      }
+                  }.searchable(text:$query, prompt:"Поиск по заметкам").navigationTitle("Заметки")
+              }
+          }
+          struct AudioShare: UIViewControllerRepresentable {
+              let file: URL
+              func makeUIViewController(context: Context) -> UIActivityViewController {
+                  UIActivityViewController(activityItems:[file],applicationActivities:nil)
+              }
+              func updateUIViewController(_ uiViewController:UIActivityViewController, context:Context) {}
+          }
+
+          struct VoiceNote: View {
+              var peer:String? = nil
+              var recipient:String = ""
+              @EnvironmentObject var client:Client
+              @Environment(\.dismiss) var dismiss
+              @State private var uploading = false
+              @State private var confirmVoice = false
+              @State private var nonce = 1
+              @Environment(\.scenePhase) private var phase
+              @State private var recorder: AVAudioRecorder?
+              @State private var player: AVAudioPlayer?
+              @State private var file: URL?
+              @State private var warning = ""
+              @State private var sharing = false
+              @State private var pending = false
+              @State private var visible = false
+              @State private var time = 0
+              private var audio: AVAudioSession { AVAudioSession.sharedInstance() }
+              private func start() {
+                  pending = true
+                  warning = ""
+                  audio.requestRecordPermission { ok in
+                      DispatchQueue.main.async {
+                          pending = false
+                          guard visible, phase != .background else { return }
+                          guard ok else { warning = "Разреши доступ к микрофону в настройках iPhone."; return }
+                          let url = FileManager.default.temporaryDirectory.appendingPathComponent("Aurora-" + UUID().uuidString + ".m4a")
+                          do {
+                              try audio.setCategory(.playAndRecord, mode:.default, options:[.defaultToSpeaker])
+                              try audio.setActive(true)
+                              let unit = try AVAudioRecorder(url:url, settings:[
+                                  AVFormatIDKey:kAudioFormatMPEG4AAC, AVSampleRateKey:44100.0,
+                                  AVNumberOfChannelsKey:1, AVEncoderBitRateKey:96000])
+                              guard unit.record(forDuration:300) else { throw CocoaError(.fileWriteUnknown) }
+                              time = 0
+                              nonce = Int.random(in:1...2147483647)
+                              recorder = unit
+                          } catch {
+                              try? FileManager.default.removeItem(at:url)
+                              try? audio.setActive(false,options:.notifyOthersOnDeactivation)
+                              warning = "Не удалось запустить микрофон. Заверши звонок и повтори."
+                          }
+                      }
+                  }
+              }
+              private func stop() {
+                  guard let unit = recorder else { return }
+                  unit.stop()
+                  recorder = nil
+                  try? audio.setActive(false, options:.notifyOthersOnDeactivation)
+                  if let test = try? AVAudioPlayer(contentsOf:unit.url), test.duration > 0 {
+                      time = Int(test.duration.rounded(.up))
+                      file = unit.url
+                  } else {
+                      try? FileManager.default.removeItem(at:unit.url)
+                      warning = "Запись пустая. Попробуй ещё раз."
+                  }
+              }
+              private func silence() {
+                  guard let player else { return }
+                  player.stop()
+                  self.player = nil
+                  try? audio.setActive(false,options:.notifyOthersOnDeactivation)
+              }
+              private func clear() {
+                  stop()
+                  silence()
+                  if let file { try? FileManager.default.removeItem(at:file) }
+                  file = nil
+                  time = 0
+              }
+              var body: some View {
+                  Form {
+                      Section {
+                          Label("\(time) сек. из 300", systemImage:recorder == nil ? "waveform" : "record.circle")
+                          if recorder != nil {
+                              Button("Остановить запись", role:.destructive) { stop() }
+                          } else if let file {
+                              Button(player == nil ? "Прослушать" : "Остановить") {
+                                  if player != nil { silence(); return }
+                                  do {
+                                      let p = try AVAudioPlayer(contentsOf:file)
+                                      try audio.setCategory(.playback)
+                                      try audio.setActive(true)
+                                      player = p
+                                      if !p.play() { silence(); warning = "Ошибка воспроизведения." }
+                                  } catch { warning = "Не удалось открыть аудио." }
+                              }
+                              if peer != nil {
+                                  Button(client.preview ? "Проверить отправку в демо":"Отправить голосовое") { silence(); confirmVoice = true }
+                              }
+                              Button("Поделиться или сохранить в Файлы") { silence(); sharing = true }
+                              Button("Удалить", role:.destructive) { clear() }
+                          } else {
+                              Button("Начать запись") { start() }.disabled(pending)
+                          }
+                          if !warning.isEmpty { Text(warning).foregroundStyle(.secondary) }
+                      } footer: {
+                          Text("Формат M4A. ВК может отклонить запись. При выходе из диктофона временный файл удаляется.")
+                      }
+                  }.navigationTitle(uploading ? "Отправка…" : "Диктофон")
+                   .disabled(uploading).interactiveDismissDisabled(uploading)
+                   .alert("Отправить запись · "+recipient+"?",isPresented:$confirmVoice) {
+                       Button("Отмена",role:.cancel){}
+                       Button("Отправить") {
+                           guard let peer, let file else { return }
+                           uploading = true
+                           Task {
+                               defer { uploading = false }
+                               do { try await client.sendRecording(file,peer:peer,nonce:nonce); dismiss() }
+                               catch { warning = error.localizedDescription }
+                           }
+                       }
+                   }
+                   .onAppear { visible = true }
+                   .onDisappear { visible = false; clear() }
+                   .onChange(of:phase) { if $0 == .background { stop(); silence() } }
+                   .onReceive(Timer.publish(every:0.5,on:.main,in:.common).autoconnect()) { _ in
+                       if let recorder {
+                           time = Int(recorder.currentTime)
+                           if !recorder.isRecording { stop() }
+                       }
+                       if let player, !player.isPlaying { silence() }
+                   }
+                   .sheet(isPresented:$sharing) { if let file { AudioShare(file:file) } }
+              }
+          }
+
+          struct ReplyReminder: View {
+              @State private var minutes = 15
+          END_AURORA_FILE
+      - name: Prepare Aurora.swift part 3
+        shell: bash
+        run: |
+          cat >> Aurora.swift <<'END_AURORA_FILE'
+              @State private var status = ""
+              @State private var working = false
+              private let center = UNUserNotificationCenter.current()
+              private let key = "aurora.local.reply"
+              private func check() async {
+                  let pending = await center.pendingNotificationRequests()
+                  if let item = pending.first(where: { $0.identifier == key }),
+                     let date = (item.trigger as? UNTimeIntervalNotificationTrigger)?.nextTriggerDate() {
+                      status = "Запланировано на " + date.formatted(date:.abbreviated,time:.shortened)
+                  } else { status = "Нет активного напоминания" }
+              }
+              private func schedule() async {
+                  working = true
+                  defer { working = false }
+                  do {
+                      guard try await center.requestAuthorization(options:[.alert,.sound]) else {
+                          status = "Уведомления отключены в настройках iPhone."
+                          return
+                      }
+                      let content = UNMutableNotificationContent()
+                      content.title = "Aurora"
+                      content.body = "Пора вернуться к переписке ВК."
+                      content.sound = .default
+                      let trigger = UNTimeIntervalNotificationTrigger(timeInterval:Double(minutes * 60), repeats:false)
+                      try await center.add(UNNotificationRequest(identifier:key,content:content,trigger:trigger))
+                      await check()
+                  } catch { status = "Не удалось создать напоминание." }
+              }
+              var body: some View {
+                  Form {
+                      Section {
+                          Picker("Через", selection:$minutes) {
+                              ForEach([5,15,30,60,120], id:\.self) { m in Text("\(m) мин").tag(m) }
+                          }
+                          Button("Установить или заменить") { Task { await schedule() } }
+                          Button("Отменить", role:.destructive) {
+                              center.removePendingNotificationRequests(withIdentifiers:[key])
+                              status = "Напоминание отменено"
+                          }
+                          Text(status).font(.footnote)
+                      } header: { Text("Таймер") } footer: {
+                          Text("Одно напоминание на устройстве. Не читает чаты и не сообщает о новых сообщениях.")
+                      }
+                  }.disabled(working).navigationTitle("Напомнить ответить").navigationBarTitleDisplayMode(.inline).task { await check() }
+              }
+          }
+          END_AURORA_FILE
+      - name: Prepare Client.swift part 1
+        shell: bash
+        run: |
+          cat > Client.swift <<'END_AURORA_FILE'
+          import SwiftUI
+          import AuthenticationServices
+          import CryptoKit
+          import Security
+
+          typealias Row = [String:Any]
+          extension Dictionary where Key == String, Value == Any {
+              func str(_ key:String) -> String { self[key] as? String ?? (self[key] as? NSNumber)?.stringValue ?? "" }
+              func obj(_ key:String) -> Row { self[key] as? Row ?? [:] }
+              func rows(_ key:String) -> [Row] { self[key] as? [Row] ?? [] }
+          }
+          struct Failure: LocalizedError {
+              let reason: String
+              init(_ reason:String) { self.reason = reason }
+              var errorDescription:String? { reason }
+          }
+          private func form(_ fields:[String:String]) -> String {
+              let safe = CharacterSet(charactersIn:"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+              return fields.sorted { $0.key < $1.key }.map { k,v in k+"="+(v.addingPercentEncoding(withAllowedCharacters:safe) ?? "") }.joined(separator:"&")
+          }
+          private func base(_ bytes:Data) -> String {
+              bytes.base64EncodedString().replacingOccurrences(of:"+",with:"-").replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
+          }
+          private func randomKey() throws -> String {
+              var bytes = [UInt8](repeating:0,count:32)
+              guard SecRandomCopyBytes(kSecRandomDefault,bytes.count,&bytes) == errSecSuccess else { throw Failure("Повтори вход.") }
+              return base(Data(bytes))
+          }
+          private struct Ticket: Codable {
+              let access:String
+              let until:Date
+              let app:String
+          }
+          private enum Vault {
+              static func query(_ id:String) -> [String:Any] { [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"aurora.native.vkid",kSecAttrAccount as String:id] }
+              static func remove(_ id:String) { SecItemDelete(query(id) as CFDictionary) }
+              static func write(_ value:Ticket, id:String) -> Bool {
+                  var q = query(id)
+                  guard let data = try? JSONEncoder().encode(value) else { return false }
+                  q[kSecValueData as String] = data
+                  q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+                  let status = SecItemAdd(q as CFDictionary,nil)
+                  if status == errSecDuplicateItem {
+                      let update = [kSecValueData as String:data]
+                      return SecItemUpdate(query(id) as CFDictionary, update as CFDictionary) == errSecSuccess
+                  }
+                  return status == errSecSuccess
+              }
+              static func read(_ id:String) -> Ticket? {
+                  var q = query(id)
+                  q[kSecReturnData as String] = true
+                  var item:CFTypeRef?
+                  guard SecItemCopyMatching(q as CFDictionary,&item) == errSecSuccess, let d = item as? Data else { return nil }
+                  return try? JSONDecoder().decode(Ticket.self,from:d)
+              }
+          }
+          private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+              func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+          }
+          @MainActor final class Client: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+              let app = Bundle.main.object(forInfoDictionaryKey:"VKAppID") as? String ?? ""
+              @Published var online = false
+              @Published var busy = false
+              @Published var status = ""
+              @Published var delivery = ""
+              @Published var generation = UUID()
+              private var auth:ASWebAuthenticationSession?
+              private var ticket:Ticket?
+              private let network = URLSession(configuration:.ephemeral,delegate:NoRedirect(),delegateQueue:nil)
+              override init() {
+                  super.init()
+                  restore()
+              }
+              @Published private(set) var accounts:[String] = []
+              @Published private(set) var selected = ""
+              private var listKey:String { "vk.accounts."+app }
+              private var activeKey:String { "vk.active."+app }
+              private func persistIndex() {
+                  UserDefaults.standard.set(accounts,forKey:listKey)
+                  UserDefaults.standard.set(selected,forKey:activeKey)
+              }
+              private func restore() {
+                  accounts = UserDefaults.standard.stringArray(forKey:listKey) ?? []
+                  let id = UserDefaults.standard.string(forKey:activeKey) ?? ""
+                  if accounts.contains(id) { choose(id) }
+              }
+              func choose(_ id:String) {
+                  guard accounts.contains(id), !busy else { return }
+                  guard let item = Vault.read(app+"."+id) else {
+                      status = "Не удалось открыть сохранённый вход. Разблокируй iPhone или войди заново."
+                      return
+                  }
+                  guard item.app == app, item.until > Date() else {
+                      forget(id)
+                      status = "Срок входа истёк. Добавь аккаунт заново."
+                      return
+                  }
+                  generation = UUID()
+                  preview = false
+                  ticket = item
+                  online = true
+                  selected = id
+                  delivery = ""
+                  status = ""
+                  persistIndex()
+              }
+              func forget(_ id:String) {
+                  if selected == id { logout(); return }
+                  Vault.remove(app+"."+id)
+                  accounts.removeAll { $0 == id }
+                  persistIndex()
+              }
+              func addAnother() {
+                  guard !busy else { return }
+                  generation = UUID()
+                  ticket = nil
+                  online = false
+                  preview = false
+                  selected = ""
+                  persistIndex()
+                  status = "Войди через VK ID под другим аккаунтом."
+              }
+              func presentationAnchor(for session:ASWebAuthenticationSession) -> ASPresentationAnchor {
+                  UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first ?? UIWindow()
+              }
+              @Published var preview = false
+              @Published private(set) var chatRevision = 0
+              private var demoLikes:Set<String> = []
+              private var sampleChat:[Row] = [["id":1,"out":0,"text":"Это локальный пример. Сообщения не уходят в ВК.","date":Int(Date().timeIntervalSince1970)]]
+              func startPreview() { preview = true; online = true; status = "" }
+              private func sample(_ method:String,_ fields:[String:String]) throws -> Any {
+                  let friend:Row = ["first_name":"Саша","last_name":"Север","id":9]
+                  let group:Row = ["name":"Зимний клуб","id":3]
+                  switch method {
+                  case "newsfeed.get":
+                      var records:[Row] = [
+                          ["source_id":-3,"post_id":1,"text":"План на выходные ❄️\nВ субботу встречаемся у катка. Возьмите термос и варежки!","likes":["count":14]],
+                          ["source_id":9,"post_id":2,"text":"Как вам новая тема? Попробуйте поменять палитру в меню Aurora.","likes":["count":7]],
+                          ["source_id":9,"post_id":3,"text":"Пример репоста","copy_history":[["id":1]]]]
+                      for i in records.indices where demoLikes.contains(records[i].str("post_id")) {
+                          let baseCount = Int(records[i].obj("likes").str("count")) ?? 0
+                          records[i]["likes"] = ["count":baseCount+1,"user_likes":1]
+                      }
+                      return ["items":records,"profiles":[friend],"groups":[group]] as Row
+                  case "users.get": return [["id":1,"first_name":"Демо","last_name":"Профиль","status":"Локальный просмотр"]] as [Row]
+                  case "groups.get": return ["items":[group]]
+                  case "friends.get": return ["items":[friend]]
+                  case "messages.getConversations":
+                      return ["items":[["conversation":["peer":["id":9]],"last_message":sampleChat.last ?? [:]] as Row],"profiles":[friend]] as Row
+                  case "messages.getHistory": return ["items":Array(sampleChat.reversed())]
+                  case "messages.send":
+                      sampleChat.append(["id":sampleChat.count+1,"text":fields["message"] ?? "","out":1,"date":Int(Date().timeIntervalSince1970)])
+                      chatRevision += 1
+                      return sampleChat.count
+                  case "likes.add": demoLikes.insert(fields["item_id"] ?? ""); return 1
+                  case "likes.delete": demoLikes.remove(fields["item_id"] ?? ""); return 1
+                  default: throw Failure("Открой сервис выше. Для загрузки каталога нужен VK ID.")
+                  }
+              }
+              func logout() {
+                  preview = false
+                  sampleChat = Array(sampleChat.prefix(1))
+                  demoLikes.removeAll()
+                  UserDefaults.standard.removeObject(forKey:"demoLinks")
+                  generation = UUID()
+                  auth?.cancel(); auth = nil; busy = false
+                  if !selected.isEmpty { Vault.remove(app+"."+selected); accounts.removeAll { $0 == selected } }
+                  selected = ""; persistIndex()
+                  ticket = nil; online = false; status = ""; delivery = ""
+              }
+              private func post(_ address:String, _ params:[String:String]) async throws -> Row {
+                  var request = URLRequest(url:URL(string:address)!)
+                  request.httpMethod = "POST"
+                  request.timeoutInterval = 20
+                  request.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type")
+                  request.httpBody = Data(form(params).utf8)
+                  let (data,response) = try await network.data(for:request)
+                  guard let http = response as? HTTPURLResponse,(200..<300).contains(http.statusCode),
+                        let row = (try? JSONSerialization.jsonObject(with:data)) as? Row else { throw Failure("Сервис ВК не вернул данные. Проверь подключение и регистрацию приложения.") }
+                  return row
+              }
+              func login(_ scope:String) {
+                  guard !busy, (Int(app) ?? 0) > 0 else { return }
+                  do {
+                      let verifier = try randomKey(), state = try randomKey()
+                      let callback = "vk"+app+"://vk.ru/blank.html"
+                      var fields = ["response_type":"code","client_id":app,"redirect_uri":callback,"state":state,
+                                    "code_challenge_method":"S256","code_challenge":base(Data(SHA256.hash(data:Data(verifier.utf8))))]
+                      if !scope.isEmpty { fields["scope"] = scope }
+                      let url = URL(string:"https://id.vk.ru/authorize?"+form(fields))!
+                      busy = true; status = ""
+                      let epoch = generation
+                      let sheet = ASWebAuthenticationSession(url:url,callbackURLScheme:"vk"+app) { [weak self] url,_ in
+                          Task { @MainActor in
+                              guard let self, epoch == self.generation else { return }
+                              defer { self.auth = nil; self.busy = false }
+                              guard let url, url.absoluteString.hasPrefix(callback+"?"),
+                                  let parts = URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems else {
+                                  self.status = "Вход отменён или VK ID не вернул подтверждение."; return
+                              }
+                              func value(_ key:String) -> String { parts.first { $0.name == key }?.value ?? "" }
+                              guard value("state") == state, !value("code").isEmpty, !value("device_id").isEmpty else {
+                                  self.status = "Вход не подтверждён. Проверь права приложения в VK ID."; return
+                              }
+                              do {
+                                  let data = try await self.post("https://id.vk.ru/oauth2/auth",["grant_type":"authorization_code","client_id":self.app,"redirect_uri":callback,"code":value("code"),"device_id":value("device_id"),"state":state,"code_verifier":verifier])
+                                  guard epoch == self.generation else { return }
+                                  guard !data.str("access_token").isEmpty, data.str("state").isEmpty || data.str("state") == state else { throw Failure("VK ID отклонил вход. Проверь настройки приложения.") }
+                                  let t = Ticket(access:data.str("access_token"),until:Date().addingTimeInterval(Double(data.str("expires_in")) ?? 3600),app:self.app)
+                                  self.ticket = t
+                                  let account = data.str("user_id")
+                                  if (Int(account) ?? 0) > 0 && Vault.write(t,id:self.app+"."+account) {
+                                      self.selected = account
+                                      if !self.accounts.contains(account) { self.accounts.append(account) }
+                                      self.persistIndex()
+                                  } else { self.status = "Аккаунт доступен только до выхода из приложения." }
+                                  self.online = true
+                              } catch { self.status = error.localizedDescription }
+                          }
+                      }
+                      sheet.prefersEphemeralWebBrowserSession = !accounts.isEmpty
+                      sheet.presentationContextProvider = self
+                      auth = sheet
+                      if !sheet.start() { busy = false; auth = nil; status = "Не удалось открыть VK ID." }
+                  } catch { status = error.localizedDescription }
+              }
+              func api(_ method:String,_ fields:[String:String] = [:]) async throws -> Any {
+                  if preview { return try sample(method,fields) }
+                  guard let ticket, ticket.until > Date() else { logout(); throw Failure("Войди через VK ID ещё раз.") }
+                  let epoch = generation
+                  var body = fields
+                  body["v"] = "5.199"; body["access_token"] = ticket.access
+                  let result = try await post("https://api.vk.ru/method/"+method,body)
+                  guard epoch == generation else { throw CancellationError() }
+                  if let response = result["response"] {
+                      if method == "messages.send" { chatRevision += 1 }
+                      return response
+                  }
+                  let code = result.obj("error").str("error_code")
+                  if code == "5" { logout(); status = "Сессия истекла. Войди снова." }
+                  throw Failure("ВК отклонил "+method+" (код "+code+"). Проверь права приложения.")
+              }
+              func sendRecording(_ file:URL, peer:String, nonce:Int) async throws {
+                  guard Int(peer) != nil, file.isFileURL, online else { throw Failure("Открой диалог заново.") }
+                  if preview {
+                      _ = try sample("messages.send",["message":"🎙 Демо · запись не отправлена в ВК"])
+                      return
+                  }
+                  let epoch = generation
+                  let server = try await api("docs.getMessagesUploadServer",["type":"audio_message","peer_id":peer]) as? Row
+                  guard let address = server?.str("upload_url"),let url = URL(string:address),
+          END_AURORA_FILE
+      - name: Prepare Client.swift part 2
+        shell: bash
+        run: |
+          cat >> Client.swift <<'END_AURORA_FILE'
+                        url.scheme == "https",let host = url.host, url.user == nil, url.password == nil, url.port == nil,
+                        ["vk.ru","vk.com","vkuseraudio.net","userapi.com","vk-cdn.net","vkuseraudio.ru","vk-cdn.ru"].contains(where:{host == $0 || host.hasSuffix("."+$0)}) else {
+                      throw Failure("Нет поддерживаемого адреса загрузки ВК.")
+                  }
+                  let boundary = "Aurora-"+UUID().uuidString
+                  var upload = URLRequest(url:url)
+                  upload.httpMethod = "POST"
+                  upload.setValue("multipart/form-data; boundary="+boundary,forHTTPHeaderField:"Content-Type")
+                  var data = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.m4a\"\r\nContent-Type: audio/mp4\r\n\r\n".utf8)
+                  data.append(try Data(contentsOf:file))
+                  data.append(Data("\r\n--\(boundary)--\r\n".utf8))
+                  guard generation == epoch else { throw CancellationError() }
+                  let (reply,response) = try await network.upload(for:upload,from:data)
+                  guard generation == epoch, (response as? HTTPURLResponse)?.statusCode == 200,
+                        let object = (try? JSONSerialization.jsonObject(with:reply)) as? Row, !object.str("file").isEmpty else {
+                      throw Failure("Сервер не принял M4A. Можно сохранить запись в Файлы.")
+                  }
+                  let result = try await api("docs.save",["file":object.str("file"),"title":"voice.m4a"]) as? Row
+                  let clip = result?.obj("audio_message") ?? [:]
+                  guard generation == epoch, Int(clip.str("id")) != nil, Int(clip.str("owner_id")) != nil else {
+                      throw Failure("ВК не подтвердил формат голосового сообщения.")
+                  }
+                  var attachment = "doc"+clip.str("owner_id")+"_"+clip.str("id")
+                  if !clip.str("access_key").isEmpty { attachment += "_"+clip.str("access_key") }
+                  _ = try await api("messages.send",["peer_id":peer,"random_id":String(nonce),"attachment":attachment])
+              }
+              func launch(_ address:String) {
+                  guard let url = URL(string:address), url.scheme == "https", ["vk.ru","vk.com","calls.vk.com","vkvideo.ru"].contains(url.host ?? ""),url.user == nil,url.password == nil, url.port == nil else { delivery = "Адрес не поддерживается."; return }
+                  delivery = "Запрашиваем открытие…"
+                  UIApplication.shared.open(url,options:[.universalLinksOnly:true]) { [weak self] ok in
+                      if !ok, url.host == "vk.ru", var other = URLComponents(url:url,resolvingAgainstBaseURL:false) {
+                          other.host = "vk.com"
+                          if let backup = other.url { self?.launch(backup.absoluteString); return }
+                      }
+                      self?.delivery = ok ? "iOS передала ссылку приложению. Проверь открывшийся экран." : "iOS не нашла приложение для этой ссылки. Проверь установку ВК и поддержку ссылки."
+                  }
+              }
+          }
+          END_AURORA_FILE
+      - name: Prepare Extras.swift part 1
+        shell: bash
+        run: |
+          cat > Extras.swift <<'END_AURORA_FILE'
+          import SwiftUI
+          import AVFoundation
+          import UniformTypeIdentifiers
+
+          struct Accounts: View {
+              @EnvironmentObject var client: Client
+              @Environment(\.dismiss) var dismiss
+              var body:some View {
+                  List {
+                      Section {
+                          ForEach(client.accounts,id:\.self) { id in
+                              Button { client.choose(id); dismiss() } label: {
+                                  Label("VK "+id,systemImage:id == client.selected ? "checkmark.circle.fill":"person.circle")
+                              }.swipeActions { Button("Выйти",role:.destructive) { client.forget(id) } }
+                          }
+                          Button("Перейти ко входу") { client.addAnother(); dismiss() }
+                      } footer: {
+                          Text("Список доступен после входа через VK ID. По истечении срока сеанса войди заново. Заметки, настройки, закладки и клан общие для устройства.")
+                      }
+                  }.disabled(client.busy || client.preview).navigationTitle("Аккаунты")
+              }
+          }
+
+          struct VoicePlayback:View {
+              let clip:Row
+              @State private var player:AVPlayer?
+              @State private var error = ""
+              var body:some View {
+                  VStack {
+                      Button(player == nil ? "▶ Голосовое · "+clip.str("duration")+" с":"Остановить") {
+                          if player != nil { player?.pause(); player = nil; return }
+                          guard let url = URL(string:clip.str("link_mp3")), url.scheme == "https",
+                                let host = url.host, ["vk.com","vk.ru","userapi.com","vkuseraudio.net","vkuseraudio.ru","vk-cdn.net","vk-cdn.ru"].contains(where:{host == $0 || host.hasSuffix("."+$0)}) else {
+                              error = "Нет поддерживаемой ссылки."; return
+                          }
+                          error = ""
+                          let audio = AVPlayer(url:url)
+                          player = audio
+                          audio.play()
+                      }
+                      if !error.isEmpty { Text(error).font(.caption) }
+                  }.onDisappear { player?.pause(); player = nil }
+                  .onReceive(Timer.publish(every:0.5,on:.main,in:.common).autoconnect()) { _ in
+                      guard let item = player?.currentItem else { return }
+                      if item.status == .failed { error = "Запись недоступна."; player = nil }
+                      else if item.currentTime().seconds >= item.duration.seconds && item.duration.seconds > 0 { player = nil }
+                  }
+              }
+          }
+
+          private final class PlaybackEvents:NSObject, AVAudioPlayerDelegate {
+              var completed: ((AVAudioPlayer, Bool) -> Void)?
+              func audioPlayerDidFinishPlaying(_ player:AVAudioPlayer, successfully flag:Bool) {
+                  DispatchQueue.main.async { [weak self] in self?.completed?(player,flag) }
+              }
+              func audioPlayerDecodeErrorDidOccur(_ player:AVAudioPlayer, error:Error?) {
+                  DispatchQueue.main.async { [weak self] in self?.completed?(player,false) }
+              }
+          }
+          struct LibraryPlayer:View {
+              @State private var events = PlaybackEvents()
+              @State private var files:[URL] = []
+              @State private var index = 0
+              @State private var audio:AVAudioPlayer?
+              @State private var active:URL?
+              @State private var picking = false
+              @State private var playing = false
+              @State private var elapsed = 0.0
+              @State private var repeatOne = false
+              @State private var warning = ""
+              @State private var finish:Date?
+              @State private var now = Date()
+              private func close() {
+                  events.completed = nil
+                  audio?.delegate = nil
+                  audio?.stop(); audio = nil; playing = false; elapsed = 0
+                  if let active { active.stopAccessingSecurityScopedResource(); self.active = nil }
+                  try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
+              }
+              private func open(_ n:Int) {
+                  guard !files.isEmpty else { return }
+                  close()
+                  warning = ""
+                  index = (n+files.count)%files.count
+                  let file = files[index]
+                  if file.startAccessingSecurityScopedResource() { active = file }
+                  do {
+                      let sound = try AVAudioPlayer(contentsOf:file)
+                      try AVAudioSession.sharedInstance().setCategory(.playback)
+                      try AVAudioSession.sharedInstance().setActive(true)
+                      events.completed = { finished, success in
+                          guard finished === self.audio else { return }
+                          let expired = self.finish.map { Date() >= $0 } ?? false
+                          let next = auNext(self.index,self.files.count,self.repeatOne,success,expired)
+                          if next >= 0 { self.open(next) }
+                          else {
+                              if !success { self.warning = "Ошибка воспроизведения." }
+                              self.playing = false
+                              finished.currentTime = 0
+                              self.elapsed = 0
+                          }
+                      }
+                      sound.delegate = events
+                      audio = sound
+                      playing = sound.play()
+                      if !playing { close(); warning = "Не удалось начать воспроизведение." }
+                  } catch { close(); warning = "Не удалось открыть аудио. Проверь загрузку файла и формат." }
+              }
+              private func clock(_ t:Double) -> String {
+                  String(format:"%d:%02d",Int(t)/60,Int(t)%60)
+              }
+              var body:some View {
+                  List {
+                      Section {
+                          Button { picking = true } label: { Label("Выбрать треки в Файлах",systemImage:"folder.badge.plus") }
+                          if let audio {
+                              Text(files[index].deletingPathExtension().lastPathComponent).font(.headline)
+                              Slider(value:Binding(get:{ elapsed },set:{ value in audio.currentTime = value; elapsed = value }), in:0...max(0.1,audio.duration))
+                              HStack { Text(clock(elapsed)); Spacer(); Text(clock(audio.duration)) }.font(.caption.monospacedDigit())
+                              HStack {
+                                  Spacer()
+                                  Button { open(index-1) } label: { Image(systemName:"backward.end.fill") }
+                                  Spacer()
+                                  Button {
+                                      if playing { audio.pause(); playing = false }
+                                      else {
+                                          try? AVAudioSession.sharedInstance().setActive(true)
+                                          playing = audio.play()
+                                          if !playing { warning = "Возобновить трек не удалось." }
+                                      }
+                                  } label: { Image(systemName:playing ? "pause.circle.fill":"play.circle.fill").font(.largeTitle) }
+                                  Spacer()
+                                  Button { open(index+1) } label: { Image(systemName:"forward.end.fill") }
+                                  Spacer()
+                              }.buttonStyle(.borderless)
+                              Toggle("Повтор трека",isOn:$repeatOne)
+                              Menu {
+                                  ForEach([10,20,30,60],id:\.self) { m in Button("\(m) мин") { finish = Date().addingTimeInterval(Double(m*60)) } }
+                                  Button("Отменить таймер") { finish = nil }
+                              } label: { Label(finish.map { "До паузы "+clock(max(0,$0.timeIntervalSince(now))) } ?? "Таймер сна",systemImage:"moon") }
+                          }
+                          if !warning.isEmpty { Text(warning) }
+                      } footer: { Text("Выбирай свои аудиофайлы. Очередь действует, пока открыт плеер. При выходе воспроизведение остановится.") }
+                      Section("Очередь") {
+                          ForEach(files.indices,id:\.self) { i in
+                              Button { open(i) } label: {
+                                  Label(files[i].lastPathComponent,systemImage:i == index && playing ? "waveform":"music.note")
+                              }
+                          }
+                      }
+                  }.navigationTitle("Моя музыка")
+                   .fileImporter(isPresented:$picking,allowedContentTypes:[.audio],allowsMultipleSelection:true) { result in
+                       do {
+                           let selected = try result.get()
+                           if !selected.isEmpty { close(); files = selected; open(0) }
+                       } catch { warning = "Файлы не выбраны." }
+                   }.onReceive(Timer.publish(every:0.4,on:.main,in:.common).autoconnect()) { tick in
+                       now = tick
+                       guard let audio else { return }
+                       if let finish, tick >= finish { audio.pause(); playing = false; self.finish = nil }
+                       elapsed = self.audio?.currentTime ?? 0
+                   }.onReceive(NotificationCenter.default.publisher(for:AVAudioSession.interruptionNotification)) { event in
+                       if let kind = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                          kind == AVAudioSession.InterruptionType.began.rawValue {
+                           audio?.pause()
+                           playing = false
+                       }
+                   }.onDisappear { close() }
+              }
+          }
+
+          struct ClanData:Codable,Equatable {
+              struct Member:Identifiable,Codable,Equatable {
+                  var id = UUID()
+                  var name:String
+                  var role = "Участник"
+              }
+              var name = ""
+              var tag = ""
+              var members:[Member] = []
+              var xp = 0
+              var coins = 0
+              var lastDay = ""
+              var completed:[String] = []
+              var badges = ["❄️"]
+              var badge = "❄️"
+              var level:Int { auLevel(xp) }
+              var summary:String { badge+" ["+tag+"] "+name+" · уровень "+String(level)+" · участников "+String(members.count) }
+              mutating func award(_ key:String, day:String) {
+                  guard let today = Int(day), today >= (Int(lastDay) ?? 0) else { return }
+                  if day != lastDay { completed = []; lastDay = day }
+                  let already = completed.contains(key)
+                  guard auAward(&xp,&coins,already) else { return }
+                  completed.append(key)
+              }
+              mutating func unlock(_ value:String) {
+                  let owned = badges.contains(value)
+                  guard auBuy(&coins,owned) else { return }
+                  if !owned { badges.append(value) }
+                  badge = value
+              }
+          }
+          struct ClanScreen:View {
+              @AppStorage("clan6") private var saved = Data()
+              @AppStorage("clan") private var template = ""
+              @State private var data = ClanData()
+              @State private var member = ""
+              @State private var didCopy = false
+              @State private var reset = false
+              private let tasks = ["Составить план","Обсудить тактику","Провести тренировку"]
+              @State private var day = String(Int(Date().timeIntervalSince1970 / 86400))
+              private var clean:String { member.trimmingCharacters(in:.whitespacesAndNewlines) }
+              private var roster:some View {
+                  Section("Состав") {
+                      HStack {
+                          TextField("Ник участника",text:$member)
+                          Button("Добавить") { data.members.append(ClanData.Member(name:clean)); member = "" }
+                           .disabled(clean.isEmpty || data.members.contains(where:{$0.name.lowercased() == clean.lowercased()}))
+                      }
+                      ForEach($data.members) { $person in
+                          Picker(person.name,selection:$person.role) {
+                              ForEach(["Лидер","Заместитель","Участник","Новичок"],id:\.self) { role in Text(role).tag(role) }
+                          }
+                      }.onDelete { data.members.remove(atOffsets:$0) }
+                  }
+              }
+              var body:some View {
+                  Form {
+                      Section {
+                          Text(data.summary).font(.headline)
+                          ProgressView(value:Double(data.xp%100),total:100)
+                          Text("\(data.xp) XP · 🪙 \(data.coins)")
+                          TextField("Название клана",text:$data.name)
+                          TextField("Тег",text:$data.tag)
+                          Button("Заменить шаблон /clan") { template = data.summary; didCopy = true }
+                          if didCopy { Text("Шаблон сохранён. При изменениях обнови его ещё раз.").font(.caption) }
+                          ShareLink(item:data.summary)
+                      } footer: { Text("Локальная карточка. Игроки не получают приглашений. Данные и награды хранятся на этом iPhone.") }
+                      roster
+                      Section("Задания дня · отметь выполненное") {
+                          ForEach(tasks,id:\.self) { task in
+                              let done = data.lastDay == day && data.completed.contains(task)
+                              Button { day = String(Int(Date().timeIntervalSince1970 / 86400)); data.award(task,day:day) } label: { Label(task,systemImage:done ? "checkmark.circle.fill":"circle") }.disabled(done)
+                          }
+                          Text("За каждое задание +25 XP и 10 монет. Смена дня по UTC.").font(.caption)
+                      }
+                      Section("Эмблемы") {
+                          ForEach(["❄️","🐺","⚡️","👑","🐉","🌙"],id:\.self) { item in
+                              Button { data.unlock(item) } label: {
+                                  HStack { Text(item); Spacer(); Text(item == data.badge ? "Выбрано":(data.badges.contains(item) ? "Выбрать":"30 монет")) }
+                              }.disabled(!data.badges.contains(item) && data.coins < 30)
+                          }
+                      }
+                      Button("Сбросить клан и прогресс",role:.destructive) { reset = true }
+                  }.navigationTitle("Мой клан")
+                   .onAppear { if let restored = try? JSONDecoder().decode(ClanData.self,from:saved) { data = restored } }
+                   .onReceive(Timer.publish(every:15,on:.main,in:.common).autoconnect()) { now in
+                       day = String(Int(now.timeIntervalSince1970 / 86400))
+                   }
+                   .onChange(of:data) { value in if let bytes = try? JSONEncoder().encode(value) { saved = bytes } }
+                   .alert("Удалить состав и награды?",isPresented:$reset) {
+                       Button("Отмена",role:.cancel){}
+                       Button("Удалить",role:.destructive) { data = ClanData(); didCopy = false }
+                   }
+              }
+          }
+          END_AURORA_FILE
+      - name: Prepare Icons.swift part 1
+        shell: bash
+        run: |
+          cat > Icons.swift <<'END_AURORA_FILE'
+          import AppKit
+          let folder = URL(fileURLWithPath: CommandLine.arguments[1])
+          for (name, base, glow) in [("Polar",NSColor.systemIndigo,NSColor.systemCyan),("Sun",NSColor.systemPink,NSColor.systemOrange),("Pine",NSColor.systemTeal,NSColor.systemGreen)] {
+              for scale in [2,3] {
+                  let n = 60 * scale
+                  let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: n, pixelsHigh: n, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+                  NSGraphicsContext.saveGraphicsState()
+                  NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+                  NSGraphicsContext.current!.cgContext.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+                  NSGradient(starting: base, ending: glow)!.draw(in: NSRect(x:0,y:0,width:60,height:60), angle: 60)
+                  NSColor.white.set()
+                  let path = NSBezierPath()
+                  path.move(to: NSPoint(x: 12,y:15))
+                  path.line(to: NSPoint(x:29,y:45))
+                  path.line(to: NSPoint(x:47,y:15))
+                  path.lineWidth = 6
+                  path.lineCapStyle = .round
+                  path.lineJoinStyle = .round
+                  path.stroke()
+                  NSBezierPath(ovalIn: NSRect(x:25,y:13,width:9,height:9)).fill()
+                  NSGraphicsContext.restoreGraphicsState()
+                  try bitmap.representation(using: .png, properties: [:])!.write(to: folder.appendingPathComponent("\(name)@\(scale)x.png"))
+              }
+          }
+          END_AURORA_FILE
+      - name: Prepare Info.plist part 1
+        shell: bash
+        run: |
+          cat > Info.plist <<'END_AURORA_FILE'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDisplayName</key>
+          	<string>Aurora</string>
+          	<key>CFBundleExecutable</key>
+          	<string>Aurora</string>
+          	<key>CFBundleIcons</key>
+          	<dict>
+          		<key>CFBundleAlternateIcons</key>
+          		<dict>
+          			<key>Pine</key>
+          			<dict>
+          				<key>CFBundleIconFiles</key>
+          				<array>
+          					<string>Pine</string>
+          				</array>
+          			</dict>
+          			<key>Sun</key>
+          			<dict>
+          				<key>CFBundleIconFiles</key>
+          				<array>
+          					<string>Sun</string>
+          				</array>
+          			</dict>
+          		</dict>
+          		<key>CFBundlePrimaryIcon</key>
+          		<dict>
+          			<key>CFBundleIconFiles</key>
+          			<array>
+          				<string>Polar</string>
+          			</array>
+          		</dict>
+          	</dict>
+          	<key>CFBundleIdentifier</key>
+          	<string>local.aurora.social</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundleName</key>
+          	<string>Aurora</string>
+          	<key>CFBundlePackageType</key>
+          	<string>APPL</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>0.6.1</string>
+          	<key>CFBundleSupportedPlatforms</key>
+          	<array>
+          		<string>iPhoneOS</string>
+          	</array>
+          	<key>CFBundleVersion</key>
+          	<string>8</string>
+          	<key>LSRequiresIPhoneOS</key>
+          	<true/>
+          	<key>MinimumOSVersion</key>
+          	<string>16.0</string>
+          	<key>NSFaceIDUsageDescription</key>
+          	<string>Для разблокировки Aurora на этом устройстве</string>
+          	<key>NSMicrophoneUsageDescription</key>
+          	<string>Для записи аудиофайлов в диктофоне Aurora</string>
+          	<key>NSPhotoLibraryAddUsageDescription</key>
+          	<string>Для сохранения выбранных фотографий</string>
+          	<key>NSPhotoLibraryUsageDescription</key>
+          	<string>Для выбора фотографий для отправки</string>
+          	<key>UIDeviceFamily</key>
+          	<array>
+          		<integer>1</integer>
+          	</array>
+          	<key>UILaunchScreen</key>
+          	<dict/>
+          </dict>
+          </plist>
+          END_AURORA_FILE
+      - name: Prepare Rules.h part 1
+        shell: bash
+        run: |
+          cat > Rules.h <<'END_AURORA_FILE'
+          #ifndef AURORA_RULES
+          #define AURORA_RULES
+          #include <stdbool.h>
+          #include <limits.h>
+          #include <string.h>
+
+          // Text and comma-separated phrases arrive in the same case from Swift.
+          static inline bool auContains(const char *text, const char *list) {
+              if (!text || !list) return false;
+              const char *spaces = " \t\r\n";
+              size_t left = strlen(text);
+              while (*list) {
+                  list += strspn(list, spaces);
+                  size_t end = strcspn(list, ","), n = end;
+                  while (n && strchr(spaces, list[n-1])) --n;
+                  if (n && n <= left) {
+                      for (size_t i=0; i<=left-n; i++)
+                          if (text[i]==list[0] && memcmp(text+i,list,n)==0) return true;
+                  }
+                  list += end;
+                  if (*list) ++list;
+              }
+              return false;
+          }
+          static inline bool auVisible(const char *text, const char *stop, const char *keep,
+                                       bool markedAd, bool hideAds, bool focus, bool repost,
+                                       bool hideReposts, bool clip, bool hideClips) {
+              if (!text || (markedAd && hideAds) || (clip && hideClips)) return false;
+              if (focus && (repost || text[strspn(text," \t\r\n")]==0)) return false;
+              return auContains(text,keep) || (!(repost && hideReposts) && !auContains(text,stop));
+          }
+          static inline long auLevel(long xp) { return xp < 0 ? 1 : 1+xp/100; }
+          static inline bool auAward(long *xp, long *coins, bool already) {
+              if (!xp || !coins || already || *xp<0 || *coins<0 ||
+                  *xp>LONG_MAX-25 || *coins>LONG_MAX-10) return false;
+              *xp += 25; *coins += 10;
+              return true;
+          }
+          static inline bool auBuy(long *coins, bool owned) {
+              if (!coins || *coins < 0) return false;
+              if (owned) return true;
+              if (*coins<30) return false;
+              *coins -= 30;
+              return true;
+          }
+          // -1 means stop. Advance only after successful natural completion.
+          static inline long auNext(long index, long count, bool repeatOne, bool finished, bool timerExpired) {
+              if (count<=0 || index<0 || index>=count || !finished || timerExpired) return -1;
+              if (repeatOne) return index;
+              return index+1<count ? index+1 : -1;
+          }
+          static inline long auLikeCount(long count, bool previous, bool current) {
+              if (count<0) count=0;
+              if (previous==current) return count;
+              if (current) return count==LONG_MAX ? count : count+1;
+              return count>0 ? count-1 : 0;
+          }
+          #endif
+          END_AURORA_FILE
+      - name: Prepare TestRules.c part 1
+        shell: bash
+        run: |
+          cat > TestRules.c <<'END_AURORA_FILE'
+          #include "Rules.h"
+          #include <stdio.h>
+          #include <stdlib.h>
+          static int tests;
+          #define CHECK(expr) do { ++tests; if (!(expr)) {fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#expr); exit(1);} } while(0)
+          int main(void) {
+              CHECK(auContains("это спойлер", " песня , спойлер , кино"));
+              CHECK(!auContains("нет"," ,   ,\n"));
+              CHECK(!auContains("да","даже"));
+              CHECK(auContains("🎙️ тест","🎙️"));
+              CHECK(auContains("секрет",",секрет,"));
+              CHECK(!auVisible("  \n","","",0,0,1,0,0,0,0));
+              CHECK(!auVisible("спорт","спорт","",0,0,0,0,0,0,0));
+              CHECK(auVisible("спорт про хоккей","спорт","хоккей",0,0,0,1,1,0,0));
+              CHECK(!auVisible("спорт","спорт","спорт",1,1,0,0,0,0,0));
+              CHECK(!auVisible("спорт","","спорт",0,0,1,1,0,0,0));
+              CHECK(!auVisible("клип","","",0,0,0,0,0,1,1));
+              CHECK(!auVisible("репост","","",0,0,0,1,1,0,0));
+              CHECK(auVisible("оригинал","","",0,1,1,0,1,0,1));
+              CHECK(auVisible("","","",0,0,0,0,0,0,0));
+              printf("Feed: %d passed\n",tests);
+              int prior=tests;
+              long xp=0, coins=0;
+              CHECK(auLevel(0)==1);
+              CHECK(auAward(&xp,&coins,0));
+              CHECK(!auAward(&xp,&coins,1));
+              CHECK(xp==25 && coins==10);
+              CHECK(!auBuy(&coins,0) && coins==10);
+              CHECK(auAward(&xp,&coins,0) && auAward(&xp,&coins,0));
+              CHECK(auBuy(&coins,0) && coins==0);
+              CHECK(auBuy(&coins,1) && coins==0);
+              CHECK(auAward(&xp,&coins,0) && auLevel(xp)==2 && coins==10);
+              CHECK(auLevel(99)==1 && auLevel(100)==2);
+              xp=LONG_MAX;
+              CHECK(!auAward(&xp,&coins,0) && coins==10);
+              printf("Clan: %d passed\n",tests-prior);
+              prior=tests;
+              CHECK(auNext(0,3,0,1,0)==1);
+              CHECK(auNext(0,3,0,0,0)==-1);
+              CHECK(auNext(1,3,1,1,0)==1);
+              CHECK(auNext(2,3,0,1,0)==-1);
+              CHECK(auNext(0,1,1,1,1)==-1);
+              CHECK(auNext(0,0,1,1,0)==-1);
+              CHECK(auNext(-1,2,1,1,0)==-1);
+              printf("Queue: %d passed\n",tests-prior);
+              prior=tests;
+              CHECK(auLikeCount(0,1,0)==0);
+              CHECK(auLikeCount(5,1,0)==4);
+              CHECK(auLikeCount(5,0,1)==6);
+              CHECK(auLikeCount(5,1,1)==5);
+              CHECK(auLikeCount(LONG_MAX,0,1)==LONG_MAX);
+              printf("Likes: %d passed\nTotal: %d passed\n",tests-prior,tests);
+          }
+          END_AURORA_FILE
+      - name: Prepare Views.swift part 1
+        shell: bash
+        run: |
+          cat > Views.swift <<'END_AURORA_FILE'
+          import SwiftUI
+          let destinations = ["feed":"Лента","friends":"Друзья","groups":"Группы","services":"Сервисы","im":"Чаты","me":"Профиль"]
+          private let symbols = ["feed":"newspaper","friends":"person.2","groups":"person.3","services":"square.grid.2x2","im":"bubble.left.and.bubble.right","me":"person.crop.circle"]
+          private let links = ["Музыка":"https://vk.ru/music","Клипы":"https://vk.ru/clips","Видео":"https://vkvideo.ru/","Звонки":"https://calls.vk.com/","Мини-приложения":"https://vk.ru/apps"]
+          private func name(_ row:Row) -> String {
+              if !row.str("name").isEmpty { return row.str("name") }
+              return (row.str("first_name")+" "+row.str("last_name")).trimmingCharacters(in:.whitespaces)
+          }
+          private func photo(_ row:Row) -> String {
+              for a in row.rows("attachments") where a.str("type") == "photo" {
+                  if let best = a.obj("photo").rows("sizes").max(by:{ (Int($0.str("width")) ?? 0) < (Int($1.str("width")) ?? 0) }) { return best.str("url") }
+              }
+              return ""
+          }
+          struct Home: View {
+              @EnvironmentObject var prefs:Preferences
+              @Environment(\.scenePhase) var phase
+              @Environment(\.accessibilityReduceMotion) var reduce
+              @StateObject private var client = Client()
+              @State private var page = "feed"
+              @State private var settings = false
+              @State private var ready = false
+              @AppStorage("flakes") var flakes = 42.0
+              @AppStorage("speed") var speed = 1.0
+              @AppStorage("palette") var palette = 0
+              @AppStorage("zoom") var zoom = 1.0
+              @AppStorage("hide") var hide = true
+              @State private var economy = ProcessInfo.processInfo.isLowPowerModeEnabled
+              var bar:[String] {
+                  var seen = Set<String>()
+                  let keys = prefs.value.tabs.filter { destinations[$0] != nil && symbols[$0] != nil && seen.insert($0).inserted }
+                  return keys.contains("services") ? keys : Array(keys.prefix(4))+["services"]
+              }
+              var body: some View {
+                  NavigationStack {
+                      VStack(spacing:0) {
+                          HStack {
+                              Button { settings = true } label: { Label("Aurora",systemImage:"snowflake").bold() }
+                              Spacer()
+                              Menu {
+                                  ForEach(destinations.keys.sorted(),id:\.self) { key in
+                                      Button(destinations[key]!) { page = key }
+                                  }
+                                  if !client.preview {
+                                      ForEach(client.accounts,id:\.self) { id in
+                                          Button((id == client.selected ? "✓ " : "")+"VK "+id) { client.choose(id) }
+                                      }
+                                      if client.online { Button("Добавить аккаунт") { client.addAnother() } }
+                                  }
+                                  if client.online { Button(client.preview ? "Выйти из демо":"Выйти на устройстве",role:.destructive) { client.logout() } }
+                              } label: { Label(destinations[page] ?? "Меню",systemImage:"chevron.down") }
+                              Spacer()
+                              Button { prefs.value.focus.toggle() } label: { Image(systemName:prefs.value.focus ? "moon.fill":"moon").frame(width:44,height:44) }.accessibilityLabel("Фокус")
+                          }.foregroundStyle(.white).padding(.horizontal)
+                           .background(LinearGradient(colors:prefs.value.oled ? [.black,.black] : colors(palette),startPoint:.leading,endPoint:.trailing))
+                          if client.preview { Text("Демо · вымышленные данные").font(.caption).foregroundStyle(.secondary) }
+                          Group {
+                              if client.online || page == "services" { SectionView(page:page).id(page) }
+                              else { Login() }
+                          }.frame(maxWidth:.infinity,maxHeight:.infinity).overlay {
+                              if phase == .active && !reduce && flakes > 0 && !(economy && prefs.value.economy) { Snow(amount:flakes,speed:speed) }
+                          }
+                          if prefs.value.bar {
+                              HStack {
+                                  ForEach(bar,id:\.self) { key in
+                                      Button {
+                                          if prefs.value.taps { UISelectionFeedbackGenerator().selectionChanged() }
+                                          page = key
+                                      } label: {
+                                          VStack {
+                                              Image(systemName:symbols[key]!)
+                                              Text(destinations[key]!).font(.caption2).lineLimit(1).minimumScaleFactor(0.7)
+                                          }.frame(maxWidth:.infinity,minHeight:48)
+                                      }.foregroundStyle(page == key ? Color.accentColor : Color.secondary)
+                                  }
+                              }.background(prefs.value.oled ? Color.black : Color(uiColor:.secondarySystemBackground))
+                          }
+                      }.toolbar(.hidden,for:.navigationBar)
+                  }.id(client.generation)
+                   .sheet(isPresented:$settings) {
+                       Card(flakes:$flakes,palette:$palette,speed:$speed,zoom:$zoom,hide:$hide)
+                           .overlay { if hide && phase != .active { Curtain() } }
+                   }
+                   .environmentObject(client)
+                   .overlay { if hide && phase != .active { Curtain() } }
+                   .onAppear { if !ready { page = destinations[prefs.value.start] == nil ? "feed":prefs.value.start; ready = true
+                          #if targetEnvironment(simulator)
+                          for testPage in ["feed","im","services","friends","groups","me"] where ProcessInfo.processInfo.arguments.contains("--check-"+testPage) {
+                              client.startPreview()
+                              page = testPage
+                          }
+                          #endif
+                      } }
+                   .onReceive(NotificationCenter.default.publisher(for:.NSProcessInfoPowerStateDidChange)) { _ in economy = ProcessInfo.processInfo.isLowPowerModeEnabled }
+              }
+          }
+          struct Login: View {
+              @EnvironmentObject var client:Client
+              @State private var extra = false
+              @State private var chats = false
+              @State private var docs = false
+              var body:some View {
+                  ScrollView {
+                      VStack(alignment:.leading,spacing:18) {
+                          Image(systemName:"snowflake").font(.system(size:50)).foregroundStyle(.blue)
+                          Text("Твой ВКонтакте").font(.largeTitle.bold())
+                          Text("Aurora · неофициальный клиент").foregroundStyle(.secondary)
+                          if (Int(client.app) ?? 0) > 0 {
+                              Toggle("Друзья, стена и группы",isOn:$extra)
+                              Toggle("Доступ к сообщениям",isOn:$chats)
+                              Toggle("Документы для голосовых",isOn:$docs)
+                              Text("Выбирай только права, согласованные для приложения. Без них некоторые разделы недоступны.").font(.footnote)
+                              Button("Войти через VK ID") {
+                                  client.login([extra ? "friends wall groups" : "",chats ? "messages":"",docs ? "docs":""].filter { !$0.isEmpty }.joined(separator:" "))
+                              }.buttonStyle(.borderedProminent).disabled(client.busy)
+                              if client.busy { ProgressView() }
+                          } else {
+                              Text("Для входа нужна сборка с App ID из кабинета VK ID. Пока доступны настройки и переходы к сервисам.")
+                          }
+                          Button("Посмотреть демо без аккаунта") { client.startPreview() }.disabled(client.busy)
+                          if !client.status.isEmpty { Text(client.status).foregroundStyle(.secondary) }
+                      }.padding(26)
+                  }
+              }
+          }
+          struct SectionView: View {
+              let page:String
+              @EnvironmentObject var client:Client
+              @EnvironmentObject var prefs:Preferences
+              @AppStorage("ads") var ads = false
+              @State private var rows:[Row] = []
+              @State private var owners:[String:Row] = [:]
+              @State private var loading = false
+              @State private var error = ""
+              @State private var query = ""
+              @State private var manual = ""
+              @State private var lastRevision = 0
+              private func show(_ item:Row) -> Bool {
+                  let o = prefs.value
+                  let text = item.str("text").lowercased()
+                  if page == "feed" {
+                      let clip = item.rows("attachments").contains { attachment in
+                          attachment.str("type") == "clip" || attachment.obj("video").str("type") == "short_video"
+                      }
+                      let trimmed = text.trimmingCharacters(in:.whitespacesAndNewlines)
+                      guard auVisible(trimmed,o.words.lowercased(),o.keep.lowercased(),
+                          item.str("marked_as_ads") == "1",ads,o.focus,!item.rows("copy_history").isEmpty,
+                          o.reposts,clip,o.clips) else { return false }
+                  }
+                  let haystack = [text,name(item),title(item),item.obj("last_message").str("text"),item.str("title")].joined(separator:" ")
+                  return query.isEmpty || haystack.localizedCaseInsensitiveContains(query)
+              }
+              private func title(_ item:Row) -> String {
+                  let peer = item.obj("conversation").obj("peer").str("id")
+                  let key = page == "im" ? peer : item.str("source_id")
+                  let room = item.obj("conversation").obj("chat_settings").str("title")
+                  if !room.isEmpty { return room }
+                  let label = name(owners[key] ?? [:])
+                  return label.isEmpty ? "ID "+key : label
+              }
+              private func load() async {
+                  guard client.online, !(client.preview && page == "services"), !loading else { return }
+                  loading = true; defer { loading = false }
+                  error = ""
+                  do {
+                      let result:Any
+                      switch page {
+                      case "feed": result = try await client.api("newsfeed.get",["filters":"post","count":"40"])
+                      case "im": result = try await client.api("messages.getConversations",["extended":"1","count":"50","fields":"photo_100"])
+                      case "me": result = try await client.api("users.get",["fields":"photo_200,status,city"])
+                      case "friends": result = try await client.api("friends.get",["fields":"photo_100","count":"200"])
+                      case "groups": result = try await client.api("groups.get",["extended":"1","count":"100"])
+                      default: result = try await client.api("apps.getCatalog",["platform":"ios","count":"50"])
+                      }
+                      let data = result as? Row ?? [:]
+                      var people:[String:Row] = [:]
+                      for person in data.rows("profiles") { people[person.str("id")] = person }
+                      for group in data.rows("groups") { people["-"+group.str("id")] = group }
+                      owners = people
+                      rows = result as? [Row] ?? data.rows("items")
+                      if page == "im" { lastRevision = client.chatRevision }
+                  } catch is CancellationError {} catch { self.error = error.localizedDescription }
+              }
+              private var services:some View {
+                  Section("Открыть в установленном приложении") {
+                      ForEach(links.keys.sorted(),id:\.self) { key in
+                          Button { client.launch(links[key]!) } label: { Label(key,systemImage:"arrow.up.forward.app") }
+                      }
+                      HStack {
+                          TextField("ID мини-приложения",text:$manual).keyboardType(.numberPad)
+                          Button("Открыть") { if let id = Int(manual), id > 0 { client.launch("https://vk.ru/app"+String(id)) } }.disabled((Int(manual) ?? 0) <= 0)
+                      }
+                      if !client.delivery.isEmpty { Text(client.delivery).font(.footnote) }
+                      Text("Без перехода в Safari. Для каталога нужен вход и доступ к apps.getCatalog.").font(.caption)
+                  }
+              }
+              @ViewBuilder private func cell(_ item:Row) -> some View {
+                  switch page {
+                  case "feed": Post(item:item,author:title(item)).id(item.str("source_id")+"_"+item.str("post_id"))
+                  case "im":
+                      let peer = item.obj("conversation").obj("peer").str("id")
+                      NavigationLink { Chat(peer:peer,title:title(item)) } label: {
+                          VStack(alignment:.leading) {
+                              Text(title(item)).bold()
+                              Text(item.obj("last_message").str("text")).lineLimit(2).foregroundStyle(.secondary)
+                          }
+                      }
+                  case "services":
+                      Button(item.str("title")) { if let id = Int(item.str("id")),id > 0 { client.launch("https://vk.ru/app"+String(id)) } }
+                  default:
+                      HStack {
+                          AsyncImage(url:URL(string:item.str(page == "me" ? "photo_200":"photo_100"))) { image in
+                              image.resizable().scaledToFill()
+                          } placeholder:{ Color.gray.opacity(0.15) }.frame(width:54,height:54).clipShape(RoundedRectangle(cornerRadius:prefs.value.square ? 9:27))
+                          VStack(alignment:.leading) {
+                              Text(name(item)).font(.headline)
+                              Text(item.str("status").isEmpty ? "ID "+item.str("id") : item.str("status")).font(.caption)
+                          }
+                          if page == "friends" { Spacer(); NavigationLink("Чат") { Chat(peer:item.str("id"),title:name(item)) } }
+                      }
+                  }
+              }
+              var body:some View {
+                  List {
+                      if page == "services" { services }
+                      if client.online && !(client.preview && page == "services") {
+                          if !client.status.isEmpty { Text(client.status) }
+                          TextField("Поиск по загруженным записям",text:$query)
+                          if loading { ProgressView() }
+                          if !error.isEmpty { Text(error); Button("Повторить") { Task { await load() } } }
+                          let visible = rows.filter(show)
+                          if visible.isEmpty && error.isEmpty && !loading { Text("Нет доступных записей") }
+                          ForEach(visible.indices,id:\.self) { i in cell(visible[i]) }
+                      }
+                  }.refreshable { await load() }
+                  .onAppear {
+                      if page == "im" && lastRevision != client.chatRevision { Task { await load() } }
+                  }.task(id:client.online) {
+                      await load()
+                      #if targetEnvironment(simulator)
+                      if client.preview && ProcessInfo.processInfo.arguments.contains("--check-"+page) && error.isEmpty {
+                          if page == "services" && links.count != 5 { return }
+          END_AURORA_FILE
+      - name: Prepare Views.swift part 2
+        shell: bash
+        run: |
+          cat >> Views.swift <<'END_AURORA_FILE'
+                          if ["me","groups","friends"].contains(page) && rows.count != 1 { return }
+                          if page == "feed" {
+                              guard rows.count == 3 else { return }
+                              let test = rows[0].str("text").lowercased()
+                              guard !auVisible(test,"катка","",false,false,false,false,false,false,false) else { return }
+                          }
+                          if page == "im" {
+                              var clan = ClanData()
+                              for task in ["a","b","c","a"] { clan.award(task,day:"1") }
+                              guard clan.xp == 75, clan.coins == 30 else { return }
+                              clan.unlock("⚡️")
+                              clan.award("a",day:"2")
+                              clan.award("old",day:"1")
+                              guard clan.xp == 100 else { return }
+                              guard clan.level == 2, clan.coins == 10, clan.badge == "⚡️" else { return }
+                              guard rows.first?.obj("conversation").obj("peer").str("id") == "9" else { return }
+                              do {
+                                  _ = try await client.api("messages.send",["message":"sample","peer_id":"9"])
+                                  let data = try await client.api("messages.getHistory",["peer_id":"9"]) as? Row
+                                  guard data?.rows("items").first?.str("text") == "sample" else { return }
+                                  try await client.sendRecording(URL(fileURLWithPath:"/demo.m4a"),peer:"9",nonce:1)
+                                  let voice = try await client.api("messages.getHistory",["peer_id":"9"]) as? Row
+                                  guard voice?.rows("items").first?.str("text").contains("Демо") == true else { return }
+                              } catch { return }
+                          }
+                          let marker = URL.documentsDirectory.appendingPathComponent("checked-"+page)
+                          try? Data(("PASS "+page+"\n").utf8).write(to:marker,options:.atomic)
+                      }
+                      #endif
+                  }
+              }
+          }
+          struct Post:View {
+              let item:Row
+              let author:String
+              @EnvironmentObject var client:Client
+              @EnvironmentObject var prefs:Preferences
+              @AppStorage("ask") var ask = true
+              @AppStorage("zoom") var zoom = 1.0
+              @AppStorage("links") var linksSaved = ""
+              @AppStorage("demoLinks") var demoLinks = ""
+              private var saved:String {
+                  get { client.preview ? demoLinks : linksSaved }
+                  nonmutating set { if client.preview { demoLinks = newValue } else { linksSaved = newValue } }
+              }
+              @State private var confirm = false
+              @State private var changed:Bool?
+              @State private var busy = false
+              @State private var error = ""
+              private var liked:Bool { changed ?? (item.obj("likes").str("user_likes") == "1") }
+              private var link:String {
+                  if client.preview { return "Демо №"+item.str("post_id")+" · "+String(item.str("text").prefix(55)).replacingOccurrences(of:"\n",with:" ") }
+                  return "https://vk.ru/wall"+item.str("source_id")+"_"+item.str("post_id")
+              }
+              private var bookmarks:[String] { saved.components(separatedBy:"\n").filter { !$0.isEmpty } }
+              private func react() {
+                  busy = true
+                  let target = !liked
+                  Task {
+                      defer { busy = false }
+                      do {
+                          _ = try await client.api(target ? "likes.add":"likes.delete",["type":"post","owner_id":item.str("source_id"),"item_id":item.str("post_id")])
+                          changed = target; error = ""
+                      } catch { self.error = error.localizedDescription }
+                  }
+              }
+              var body:some View {
+                  VStack(alignment:.leading,spacing:prefs.value.compact ? 5:13) {
+                      Text(author).font(.headline)
+                      if !item.str("text").isEmpty { Text(item.str("text")).font(.system(size:17 * zoom)).textSelection(.enabled) }
+                      if let url = URL(string:photo(item)),url.scheme == "https" {
+                          AsyncImage(url:url) { image in image.resizable().scaledToFit() } placeholder:{ ProgressView() }
+                      } else if !item.rows("attachments").isEmpty { Text("Есть вложения").font(.caption) }
+                      HStack {
+                          Button { if ask { confirm = true } else { react() } } label: { Image(systemName:liked ? "heart.fill":"heart") }.disabled(busy)
+                          if !prefs.value.counts {
+                              let before = item.obj("likes").str("user_likes") == "1"
+                              let original = Int(item.obj("likes").str("count")) ?? 0
+                              Text(String(auLikeCount(original,before,liked)))
+                          }
+                          Spacer()
+                          Button {
+                              saved = (bookmarks.contains(link) ? bookmarks.filter { $0 != link } : [link]+bookmarks).joined(separator:"\n")
+                          } label: { Image(systemName:bookmarks.contains(link) ? "bookmark.fill":"bookmark") }
+                          if !client.preview, let url = URL(string:link) { ShareLink(item:url) }
+                      }.buttonStyle(.borderless)
+                      if !error.isEmpty { Text(error).font(.caption) }
+                  }.alert(liked ? "Убрать лайк?" : "Поставить лайк?",isPresented:$confirm) {
+                      Button("Да") { react() }; Button("Отмена",role:.cancel) {}
+                  }
+              }
+          }
+          struct Chat:View {
+              let peer:String
+              let title:String
+              @EnvironmentObject var client:Client
+              @EnvironmentObject var prefs:Preferences
+              @State private var messages:[Row] = []
+              @AppStorage("info") var quickInfo = "Расскажи о себе ✨"
+              @AppStorage("clan") var quickClan = "Играем сегодня? ❄️"
+              @AppStorage("busy") var quickBusy = "Сейчас занят, отвечу позже"
+              @State private var draft = ""
+              @State private var record = false
+              @Environment(\.scenePhase) private var chatPhase
+              @State private var refreshing = false
+              @State private var lastSeen = Date.distantPast
+              @State private var error = ""
+              @State private var sending = false
+              @State private var confirm = false
+              @State private var lastText = ""
+              @State private var nonce = 0
+              @State private var revision = UUID()
+              private func refresh() async {
+                  if Task.isCancelled { return }
+                  refreshing = true
+                  lastSeen = Date()
+                  let id = UUID()
+                  revision = id
+                  defer { if id == revision { refreshing = false } }
+                  do {
+                      let history = try await client.api("messages.getHistory",["peer_id":peer,"count":"50"]) as? Row ?? [:]
+                      guard id == revision else { return }
+                      messages = Array(history.rows("items").reversed())
+                      error = ""
+                  } catch { if id == revision && !Task.isCancelled { self.error = error.localizedDescription } }
+              }
+              private func send() {
+                  let text = draft.trimmingCharacters(in:.whitespacesAndNewlines)
+                  guard !text.isEmpty, !sending, Int(peer) != nil else { return }
+                  if lastText != text { nonce = Int.random(in:1...2147483647); lastText = text }
+                  sending = true
+                  Task {
+                      defer { sending = false }
+                      do {
+                          _ = try await client.api("messages.send",["peer_id":peer,"random_id":String(nonce),"message":text])
+                          draft = ""; lastText = ""
+                          await refresh()
+                      } catch { self.error = error.localizedDescription }
+                  }
+              }
+              var body:some View {
+                  VStack {
+                      ScrollViewReader { reader in
+                          ScrollView {
+                              LazyVStack {
+                                  ForEach(messages.indices,id:\.self) { i in
+                                      let m = messages[i]
+                                      let own = m.str("out") == "1"
+                                      VStack(alignment:.leading,spacing:4) {
+                                          if !own && (Int(peer) ?? 0) >= 2000000000 { Text("ID "+m.str("from_id")).font(.caption) }
+                                          if !m.str("text").isEmpty { Text(m.str("text")).textSelection(.enabled) }
+                                          if let url = URL(string:photo(m)),url.scheme == "https" {
+                                              AsyncImage(url:url) { image in image.resizable().scaledToFit() } placeholder:{ ProgressView() }
+                                          } else if let voice = m.rows("attachments").first(where: { $0.str("type") == "audio_message" }) {
+                                              VoicePlayback(clip:voice.obj("audio_message"))
+                                          } else if !m.rows("attachments").isEmpty { Text("Вложение").italic() }
+                                          if let seconds = Double(m.str("date")) { Text(Date(timeIntervalSince1970:seconds),style:.time).font(.caption2) }
+                                      }.padding(10).background(own ? Color.blue.opacity(0.18):Color.gray.opacity(0.14),in:RoundedRectangle(cornerRadius:15))
+                                      .frame(maxWidth:.infinity,alignment:own ? .trailing:.leading).id(i)
+                                  }
+                              }.padding()
+                          }.onChange(of:messages.last?.str("id")) { _ in if !messages.isEmpty { reader.scrollTo(messages.count-1,anchor:.bottom) } }
+                      }
+                      if !error.isEmpty { Text(error).font(.caption).padding(.horizontal) }
+                      HStack {
+                          Menu {
+                              ForEach(["info","clan","busy","draft"],id:\.self) { key in
+                                  Button(["info":"/info","clan":"/clan","busy":"Занят","draft":"Черновик"][key] ?? key) {
+                                      draft += ["info":quickInfo,"clan":quickClan,"busy":quickBusy][key] ?? UserDefaults.standard.string(forKey:key) ?? ""
+                                  }
+                              }
+                          } label: { Image(systemName:"plus.circle") }
+                          Button { record = true } label: { Image(systemName:"mic.fill") }.accessibilityLabel("Записать голосовое")
+                          TextField("Сообщение",text:$draft,axis:.vertical).lineLimit(1...5).textFieldStyle(.roundedBorder)
+                          Button { if prefs.value.guardMore { confirm = true } else { send() } } label: { Image(systemName:"arrow.up.circle.fill").font(.title) }.disabled(draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                      }.disabled(sending).padding()
+                  }.navigationTitle(title).navigationBarTitleDisplayMode(.inline).toolbar(.visible,for:.navigationBar)
+                   .toolbar { Button("Обновить") { Task { await refresh() } } }
+                   .alert("Отправить сообщение?",isPresented:$confirm) { Button("Отправить") { send() }; Button("Отмена",role:.cancel) {} }
+                   .sheet(isPresented:$record,onDismiss:{ Task { await refresh() } }) {
+                       NavigationStack {
+                           VoiceNote(peer:peer,recipient:title)
+                       }
+                   }
+                   .task { await refresh() }
+                   .onReceive(Timer.publish(every:3,on:.main,in:.common).autoconnect()) { now in
+                       guard chatPhase == .active, !record, !sending, !refreshing, !client.preview,
+                             error.isEmpty, now.timeIntervalSince(lastSeen) >= 12 else { return }
+                       Task { await refresh() }
+                   }
+              }
+          }
+          END_AURORA_FILE
+      - name: Prepare build.sh part 1
+        shell: bash
+        run: |
+          cat > build.sh <<'END_AURORA_FILE'
+          #!/bin/bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          cc -std=c11 -O2 -Wall -Wextra -Werror TestRules.c -o "$tmp/rules"
+          "$tmp/rules"
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          app="$tmp/Payload/Aurora.app"
+          mkdir -p "$app"
+          xcrun --sdk macosx swift Icons.swift "$app"
+          cp Info.plist "$app/"
+          if [[ -n "${BUNDLE_ID:-}" ]]; then
+            [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || exit 3
+            plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$app/Info.plist"
+          fi
+          if [[ -n "${VK_APP_ID:-}" ]]; then
+            [[ "$VK_APP_ID" =~ ^[1-9][0-9]{0,15}$ ]] || exit 4
+            plutil -insert VKAppID -string "$VK_APP_ID" "$app/Info.plist"
+            plutil -insert CFBundleURLTypes -json "[{\"CFBundleURLSchemes\":[\"vk${VK_APP_ID}\"]}]" "$app/Info.plist"
+          fi
+          xcrun --sdk iphoneos swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -O -sdk "$sdk" -target arm64-apple-ios16.0 Aurora.swift Client.swift Views.swift Extras.swift -o "$app/Aurora"
+          plutil -lint "$app/Info.plist"
+          (cd "$tmp" && zip -qr Aurora-unsigned.ipa Payload)
+          mv "$tmp/Aurora-unsigned.ipa" .
+          END_AURORA_FILE
+      - name: Prepare check_links.py part 1
+        shell: bash
+        run: |
+          cat > check_links.py <<'END_AURORA_FILE'
+          import os,json,urllib.request,concurrent.futures
+          hosts=['vk.ru','vk.com','vkvideo.ru','calls.vk.com']
+          def check(host):
+              try:
+                  with urllib.request.urlopen('https://app-site-association.cdn-apple.com/a/v1/'+host,timeout=10) as r:
+                      data=json.load(r)
+                  n=len(data.get('applinks',{}).get('details',[]))
+                  return f'{host} — записей applinks в CDN Apple: {n}'
+              except Exception as e: return f'{host} — не удалось проверить ({type(e).__name__})'
+          if __name__=='__main__':
+              with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                  report='### Ассоциации доменов с приложениями\n\n'+'\n'.join('- '+v for v in pool.map(check,hosts))+'\n\nОткрытие конкретных экранов проверяется на iPhone.\n'
+              print(report)
+              if os.getenv('GITHUB_STEP_SUMMARY'):
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(report)
+          END_AURORA_FILE
+      - name: Prepare simulator.sh part 1
+        shell: bash
+        run: |
+          cat > simulator.sh <<'END_AURORA_FILE'
+          #!/bin/bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          xcrun simctl list devices available -j > "$tmp/devices.json"
+          device=$(python3 - "$tmp/devices.json" <<'PY'
+          import json,sys
+          data=json.load(open(sys.argv[1]))['devices']
+          phones=[d for k,v in data.items() if '.iOS-' in k for d in v if d['name'].startswith("iPhone")]
+          if not phones: sys.exit("No iOS simulator runtime")
+          d=next((d for d in phones if d['name']=="iPhone 14"),phones[-1])
+          print(d['name'],file=sys.stderr)
+          print(d['udid'])
+          PY
+          )
+          app="$tmp/Aurora.app"
+          mkdir -p "$app"
+          cp Info.plist "$app/"
+          plutil -replace CFBundleSupportedPlatforms.0 -string iPhoneSimulator "$app/Info.plist"
+          sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          xcrun --sdk iphonesimulator swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -sdk "$sdk" -target "$(uname -m)-apple-ios16.0-simulator" Aurora.swift Client.swift Views.swift Extras.swift -o "$app/Aurora"
+          codesign --force --sign - "$app"
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" "$app"
+          bundle=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
+          for page in feed im services friends groups me; do
+            xcrun simctl terminate "$device" "$bundle" 2>/dev/null || true
+            data=$(xcrun simctl get_app_container "$device" "$bundle" data)
+            marker="$data/Documents/checked-$page"
+            rm -f "$marker"
+            xcrun simctl launch "$device" "$bundle" "--check-$page"
+            for attempt in {1..30}; do
+              if [[ -s "$marker" ]]; then break; fi
+              sleep 1
+            done
+            test -s "$marker" || { echo "Screen did not finish: $page"; exit 1; }
+            cat "$marker"
+            sleep 1
+            xcrun simctl io "$device" screenshot "screen-$page.png"
+          done
+          END_AURORA_FILE
+      - name: Verify source integrity
+        shell: bash
+        run: |
+          python3 - <<'END_HASH'
+          from pathlib import Path
+          from hashlib import sha256
+          assert sha256(Path('Aurora.swift').read_bytes()).hexdigest() == '9185783f25d5049c55360134b5c3eb542ba68ac1cd098f642750da202a6422a5', 'Aurora.swift'
+          assert sha256(Path('Client.swift').read_bytes()).hexdigest() == '5c0348d19a73e100e394de1dca57cded81e4c4476624456b0880a5324c748d90', 'Client.swift'
+          assert sha256(Path('Extras.swift').read_bytes()).hexdigest() == 'ae0c2b9390009a7ed4a8ccf670cac4c67239bf9e4ae9945e04b3f03d5286e5e1', 'Extras.swift'
+          assert sha256(Path('Icons.swift').read_bytes()).hexdigest() == 'fd7384812c0eacf31b620ba387282d9710c6abf6776b8b48908f4866a0d02126', 'Icons.swift'
+          assert sha256(Path('Info.plist').read_bytes()).hexdigest() == '1e9bd9112f8935bc1c40cb96b4f75ee2f372aab94eb97cf6785932cc36525bf6', 'Info.plist'
+          assert sha256(Path('Rules.h').read_bytes()).hexdigest() == 'e89cc4bcdf8ca524143b16007255c3dc60a80dfcaae0d5e92c4ddf0871f024fb', 'Rules.h'
+          assert sha256(Path('TestRules.c').read_bytes()).hexdigest() == '4cd5a743a904b8b1490266feefe150d54884c5846bf145e99223504f3cf16fd6', 'TestRules.c'
+          assert sha256(Path('Views.swift').read_bytes()).hexdigest() == '4d5622ceed2ab60256d89727da647bd5ef98af5199f096ec2906c669da3d8a76', 'Views.swift'
+          assert sha256(Path('build.sh').read_bytes()).hexdigest() == '5e2f1b5bc36a66eff12afe3e12aa22d68ffdc73a77c0937b0327144956210186', 'build.sh'
+          assert sha256(Path('check_links.py').read_bytes()).hexdigest() == 'e80f6d59adf4ee727c3b95909736322d072f922bb66239fc2e6d86d626f42ca9', 'check_links.py'
+          assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == '32a65da5984d4f7665dbb9336fa5121dfccc5eba53070c3773f710c45e380598', 'simulator.sh'
+          print('Verified all source files')
+          END_HASH
+      - name: Build
+        shell: bash
+        env:
+          VK_APP_ID: ${{ inputs.vk_app_id }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          bash build.sh
+          unzip -t Aurora-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aurora-iPhone
+          path: Aurora-unsigned.ipa
+          if-no-files-found: error
+      - name: Launch native demo on iOS Simulator
+        timeout-minutes: 10
+        run: bash simulator.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Aurora-simulator
+          path: screen-*.png
+          if-no-files-found: warn
+      - name: Check Apple app associations
+        if: always()
+        continue-on-error: true
+        run: python3 check_links.py
