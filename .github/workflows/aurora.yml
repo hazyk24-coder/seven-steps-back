@@ -1214,35 +1214,6 @@ jobs:
               }
           }
           END_AURORA_FILE
-      - name: Prepare Icons.swift part 1
-        shell: bash
-        run: |
-          cat > Icons.swift <<'END_AURORA_FILE'
-          import AppKit
-          let folder = URL(fileURLWithPath: CommandLine.arguments[1])
-          for (name, base, glow) in [("Polar",NSColor.systemIndigo,NSColor.systemCyan),("Sun",NSColor.systemPink,NSColor.systemOrange),("Pine",NSColor.systemTeal,NSColor.systemGreen)] {
-              for scale in [2,3] {
-                  let n = 60 * scale
-                  let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: n, pixelsHigh: n, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-                  NSGraphicsContext.saveGraphicsState()
-                  NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-                  NSGraphicsContext.current!.cgContext.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
-                  NSGradient(starting: base, ending: glow)!.draw(in: NSRect(x:0,y:0,width:60,height:60), angle: 60)
-                  NSColor.white.set()
-                  let path = NSBezierPath()
-                  path.move(to: NSPoint(x: 12,y:15))
-                  path.line(to: NSPoint(x:29,y:45))
-                  path.line(to: NSPoint(x:47,y:15))
-                  path.lineWidth = 6
-                  path.lineCapStyle = .round
-                  path.lineJoinStyle = .round
-                  path.stroke()
-                  NSBezierPath(ovalIn: NSRect(x:25,y:13,width:9,height:9)).fill()
-                  NSGraphicsContext.restoreGraphicsState()
-                  try bitmap.representation(using: .png, properties: [:])!.write(to: folder.appendingPathComponent("\(name)@\(scale)x.png"))
-              }
-          }
-          END_AURORA_FILE
       - name: Prepare Info.plist part 1
         shell: bash
         run: |
@@ -1890,6 +1861,7 @@ jobs:
           cat > build.sh <<'END_AURORA_FILE'
           #!/bin/bash
           set -euo pipefail
+          trap 'echo "::error::build.sh line $LINENO, exit $?"' ERR
           cd "$(dirname "$0")"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
@@ -1898,7 +1870,7 @@ jobs:
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           app="$tmp/Payload/Aurora.app"
           mkdir -p "$app"
-          xcrun --sdk macosx swift Icons.swift "$app"
+          python3 icons.py "$app"
           cp Info.plist "$app/"
           if [[ -n "${BUNDLE_ID:-}" ]]; then
             [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || exit 3
@@ -1909,6 +1881,7 @@ jobs:
             plutil -insert VKAppID -string "$VK_APP_ID" "$app/Info.plist"
             plutil -insert CFBundleURLTypes -json "[{\"CFBundleURLSchemes\":[\"vk${VK_APP_ID}\"]}]" "$app/Info.plist"
           fi
+          echo "Compiling Aurora for iPhone"
           xcrun --sdk iphoneos swiftc -import-objc-header Rules.h -swift-version 5 -parse-as-library -O -sdk "$sdk" -target arm64-apple-ios16.0 Aurora.swift Client.swift Views.swift Extras.swift -o "$app/Aurora"
           plutil -lint "$app/Info.plist"
           (cd "$tmp" && zip -qr Aurora-unsigned.ipa Payload)
@@ -1933,6 +1906,34 @@ jobs:
               print(report)
               if os.getenv('GITHUB_STEP_SUMMARY'):
                   with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(report)
+          END_AURORA_FILE
+      - name: Prepare icons.py part 1
+        shell: bash
+        run: |
+          cat > icons.py <<'END_AURORA_FILE'
+          import sys,struct,zlib,math
+          from pathlib import Path
+          out=Path(sys.argv[1])
+          def word(v):return struct.pack('>I',v)
+          def block(tag,b):return word(len(b))+tag+b+word(zlib.crc32(tag+b))
+          def distance(x,y,a,b,c,d):
+              u,v=c-a,d-b
+              t=max(0,min(1,((x-a)*u+(y-b)*v)/(u*u+v*v)))
+              return math.hypot(x-a-t*u,y-b-t*v)
+          for name,start,end in [('Polar',(76,51,209),(16,202,240)),('Sun',(231,36,113),(255,169,38)),('Pine',(0,89,116),(32,210,139))]:
+              for s in (2,3):
+                  n=60*s
+                  data=bytearray()
+                  for j in range(n):
+                      data.append(0)
+                      for i in range(n):
+                          x,y=(i+.5)/s,(j+.5)/s
+                          r=min(distance(x,y,12,45,30,14)-3,distance(x,y,30,14,48,45)-3,math.hypot(x-30,y-42)-4.5)
+                          w=max(0,min(1,.5-r*s))
+                          t=(x+60-y)/120
+                          data.extend(round(255*w+(1-w)*(a+(b-a)*t)) for a,b in zip(start,end))
+                  png=bytes.fromhex('89504e470d0a1a0a')+block(b'IHDR',word(n)*2+bytes([8,2,0,0,0]))+block(b'IDAT',zlib.compress(data))+block(b'IEND',b'')
+                  (out/f'{name}@{s}x.png').write_bytes(png)
           END_AURORA_FILE
       - name: Prepare simulator.sh part 1
         shell: bash
@@ -1989,13 +1990,13 @@ jobs:
           assert sha256(Path('Aurora.swift').read_bytes()).hexdigest() == '9185783f25d5049c55360134b5c3eb542ba68ac1cd098f642750da202a6422a5', 'Aurora.swift'
           assert sha256(Path('Client.swift').read_bytes()).hexdigest() == '5c0348d19a73e100e394de1dca57cded81e4c4476624456b0880a5324c748d90', 'Client.swift'
           assert sha256(Path('Extras.swift').read_bytes()).hexdigest() == 'ae0c2b9390009a7ed4a8ccf670cac4c67239bf9e4ae9945e04b3f03d5286e5e1', 'Extras.swift'
-          assert sha256(Path('Icons.swift').read_bytes()).hexdigest() == 'fd7384812c0eacf31b620ba387282d9710c6abf6776b8b48908f4866a0d02126', 'Icons.swift'
           assert sha256(Path('Info.plist').read_bytes()).hexdigest() == '1e9bd9112f8935bc1c40cb96b4f75ee2f372aab94eb97cf6785932cc36525bf6', 'Info.plist'
           assert sha256(Path('Rules.h').read_bytes()).hexdigest() == 'e89cc4bcdf8ca524143b16007255c3dc60a80dfcaae0d5e92c4ddf0871f024fb', 'Rules.h'
           assert sha256(Path('TestRules.c').read_bytes()).hexdigest() == '4cd5a743a904b8b1490266feefe150d54884c5846bf145e99223504f3cf16fd6', 'TestRules.c'
           assert sha256(Path('Views.swift').read_bytes()).hexdigest() == '4d5622ceed2ab60256d89727da647bd5ef98af5199f096ec2906c669da3d8a76', 'Views.swift'
-          assert sha256(Path('build.sh').read_bytes()).hexdigest() == '5e2f1b5bc36a66eff12afe3e12aa22d68ffdc73a77c0937b0327144956210186', 'build.sh'
+          assert sha256(Path('build.sh').read_bytes()).hexdigest() == '1f8ff271261dcb4d87330c426a89e662560bb5e9a004f3f96aae23c740a20f93', 'build.sh'
           assert sha256(Path('check_links.py').read_bytes()).hexdigest() == 'e80f6d59adf4ee727c3b95909736322d072f922bb66239fc2e6d86d626f42ca9', 'check_links.py'
+          assert sha256(Path('icons.py').read_bytes()).hexdigest() == 'c87bdd84f3de832b92a0b7f099735283360979bbb9f66c6671a2fddc74025f78', 'icons.py'
           assert sha256(Path('simulator.sh').read_bytes()).hexdigest() == '32a65da5984d4f7665dbb9336fa5121dfccc5eba53070c3773f710c45e380598', 'simulator.sh'
           print('Verified all source files')
           END_HASH
