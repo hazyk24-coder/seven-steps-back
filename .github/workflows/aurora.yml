@@ -15,7 +15,7 @@ name: Aurora Native
 permissions: {}
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 25
     steps:
       - name: Prepare Aurora.swift part 1
